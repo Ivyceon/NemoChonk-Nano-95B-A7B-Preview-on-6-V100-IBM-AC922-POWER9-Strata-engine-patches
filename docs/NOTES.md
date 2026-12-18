@@ -8,24 +8,32 @@ on every GPU:
 
 | `--chunk` | per‑GPU `kv+scratch` @ `--ctx 40000` | notes |
 |---:|---:|---|
-| 2048 | 0.75 GiB | baseline; safe for 512K context (smallest free ~2.8 GiB @512K) |
+| 2048 | 0.75 GiB | baseline; BF16 KV safe for 512K context (smallest free ~2.5 GiB @512K in service) |
 | 4096 | 1.49 GiB | +0.75 GiB vs 2048 |
-| 8192 | 2.98 GiB | +2.2 GiB vs 2048; tightest GPU ~13.75 GiB @ctx 40000 (16 GiB card) |
+| 8192 | 2.98 GiB | +2.2 GiB vs 2048; with `--kv int8`, fits 512K context (tightest GPU ~683 MiB free) |
 
 Recommended profiles:
 
-| Context | `--chunk` | `NC_PIPE_MB` | 32K prefill measured |
-|---|---:|---:|---:|
-| ≤ 40K | **8192** | **1024** | 3,475 tok/s |
-| 64K–128K | 2048 / 4096 | 512 / 1024 | 64K: 1,050 tok/s (chunk 2048, pre‑TC/pipeline) |
-| 512K | 2048 | 512 | not re‑benchmarked after pipeline |
+| Context / KV | `--chunk` | `NC_PIPE_MB` | measured |
+|---|---:|---:|---|
+| ≤ 512K, `--kv int8` | **8192** | **1024** | 3,351 tok/s @7.3K prompt, 2,882 tok/s @18K, 512K ctx |
+| ≤ 40K (BF16) | **8192** | **1024** | 3,475 tok/s @32K bench |
+| 64K–128K (BF16) | 2048 / 4096 | 512 / 1024 | 64K: 1,050 tok/s (chunk 2048, pre‑TC/pipeline) |
+| 512K, `--kv bf16` | 2048 | 512 | VRAM-safe fallback (no int8 KV) |
 
 The pipeline only engages when `chunk >= 2 * NC_PIPE_MB`; otherwise (and for single GPU,
 `--dump-taps`, active peer) the serial path is used automatically.
 
+## INT8 KV cache (`--kv int8`)
+
+- `--kv int8` stores DSA K/V/indexer-K caches as per-token symmetric int8 with an fp32 scale per token (~0.5% overhead); `--kv bf16` is the default and falls back to the original kernels.
+- At 512K a DSA layer is 640 MiB BF16 → ~326 MiB INT8; GPU1 (2 DSA blocks) saves ~0.63 GiB, which is what brings it back above the 384 MiB expert-placement reserve when running `--chunk 8192` (`kv+scratch` 3.04 GiB/GPU). Loads with 14,848/14,848 experts in VRAM; GPU1/2/4 end with ~683/939/939 MiB free.
+- Measured on the 512K config: 7.3K prompt 3,351 tok/s prefill; 18K needle-in-haystack 2,882 tok/s with exact code recall; greedy decode ~90 tok/s (MTP 75%); temp 0.7 ~67 tok/s (acceptance ~49–59%); tool call + SSE OK. See `docs/BENCHMARKS.md` §5.5.
+- Dequantization happens in registers/shared-memory tile loads for indexer and MQA attention; BF16 and INT8 paths share the same template code (`k_dsa_indexer_scores_vec<Q8>`, `k_dsa_indexer_scores_tc<Q8>`, `k_mqa_attn_mqa16<Q8>`, `k_mqa_attn_split<Q8>`, `k_mqa_attn_tc<Q8>`).
+
 ## MTP
 
-- Greedy only (`--temp 0`). With `--temp > 0` MTP is not used (same as upstream).
+- Works at every temperature: `--temp 0` uses the GPU‑argmax greedy verifier; `--temp > 0` uses exact speculative sampling (`step_mtp_sample`: draft q sampled from the tempered MTP logits, accept with `min(1, p(x)/q(x))`, reject → sample from normalized `max(0, p − q)`), matching `sample_logits`' temperature/min‑p/top‑k/top‑p transform. Acceptance at `temp 0.7` is ~45–55 %, giving a modest gain over plain sampling (~62 vs ~55 tok/s at a 7.3K prompt); greedy gets ~77 tok/s at the same prompt.
 - `--mtp-depth 2` is the best setting on this model (depth 1 has higher acceptance but fewer
   tokens per step; depth ≥ 3 acceptance collapses and throughput drops).
 - MTP costs ~5–6 % prefill (one extra head per chunk), and now also works with vision input.
@@ -91,13 +99,27 @@ The pipeline only engages when `chunk >= 2 * NC_PIPE_MB`; otherwise (and for sin
 
 ## HTTP server
 
-- Single slot: requests are handled sequentially inside the accept loop
-  (`/props` reports `total_slots: 1`). Do not expect concurrent decode.
+- Single slot: chat completions are serialized by an engine mutex (`/props` reports `total_slots: 1`);
+  other HTTP routes (static UI, `/metrics`, `/health`, `/settings`) are handled on per-connection
+  worker threads and stay responsive during generation. Do not expect concurrent decode.
 - Multimodal content parts: `text`, `input_text`, `image_url` (string or `{url}`),
   `input_image`, `image`; data URLs (`data:image/...;base64,...`), `http(s)` URLs and local
   paths are all accepted as image references.
 - Image temp handling writes decoded base64 to `/tmp`; ensure `/tmp` has space and is
   writable by the server user.
+- Output cap: when a request omits `max_tokens`/`max_completion_tokens` the server generates up to the
+  remaining context (`max_ctx - prompt_tokens`) instead of a fixed 2K cap; an explicit positive
+  `max_tokens` still limits the answer, and the server clamps it to the remaining context.
+- Output cap: when a request omits `max_tokens`/`max_completion_tokens` the server generates up to the
+  remaining context (`max_ctx - prompt_tokens`) instead of a fixed 2K cap; an explicit positive
+  `max_tokens` still limits the answer, and the server clamps it to the remaining context.
+- Web UI: `GET /` serves the ported Strata page from `--webui-dir` / `$NC_WEBUI_DIR` / `tools/web`.
+  `/metrics` reflects live engine state (`idle` / `reading` with chunked prefill progress /
+  `generating` with token count and tok/s), real GPU stats via NVML `dlopen` (fallback `nvidia-smi`),
+  CPU/RAM/disk from `/proc`, engine facts for About, and the last 64 requests. The page hides the
+  Images tab (`image_generation:false`) and the Anthropic base-URL row. `POST /settings
+  {"defaults": {...}|null}` stores shared sampling defaults that apply to requests omitting those
+  fields (in-memory only).
 
 ## Build tips
 

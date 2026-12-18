@@ -1,5 +1,5 @@
 diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
-index 937a525..dcbc549 100644
+index 937a525..f477969 100644
 --- a/engine/src/nemochonk/nc_engine.cu
 +++ b/engine/src/nemochonk/nc_engine.cu
 @@ -12,6 +12,9 @@
@@ -12,7 +12,24 @@ index 937a525..dcbc549 100644
  
  namespace strata::nemochonk {
  
-@@ -270,6 +273,7 @@ struct GpuCtx {
+@@ -209,9 +212,16 @@ struct GdpState {
+ };
+ 
+ struct DsaCache {
++    bool kv_int8 = false;
+     __nv_bfloat16* k_cache = nullptr;
+     __nv_bfloat16* v_cache = nullptr;
+     __nv_bfloat16* idx_k_cache = nullptr;
++    int8_t* k_cache_q8 = nullptr;
++    int8_t* v_cache_q8 = nullptr;
++    int8_t* idx_k_cache_q8 = nullptr;
++    float* k_scale = nullptr;
++    float* v_scale = nullptr;
++    float* idx_k_scale = nullptr;
+ };
+ 
+ struct MtpWeights {
+@@ -270,6 +280,7 @@ struct GpuCtx {
      int         promo_ring_cur = 0;
  
      float* d_streams = nullptr;
@@ -20,7 +37,7 @@ index 937a525..dcbc549 100644
      __nv_bfloat16* d_emb_in = nullptr;
      __nv_bfloat16* d_normed = nullptr;
      __nv_bfloat16* d_shortcut = nullptr;
-@@ -560,6 +564,7 @@ struct NcEngine::Impl {
+@@ -560,6 +571,7 @@ struct NcEngine::Impl {
          int pos = 0;
          int mtp_pos = 0;
          std::vector<int> tokens;
@@ -28,7 +45,7 @@ index 937a525..dcbc549 100644
          std::vector<GdpLayerSnap> gdp;
          std::vector<uint16_t> saved_last_h;
      };
-@@ -597,6 +602,7 @@ struct NcEngine::Impl {
+@@ -597,6 +609,7 @@ struct NcEngine::Impl {
      std::unique_ptr<CpuMxfp4Pool> cpu_pool;
  
      ~Impl() {
@@ -36,7 +53,105 @@ index 937a525..dcbc549 100644
          if (h_emb_stage) cudaFreeHost(h_emb_stage);
          if (h_streams_bridge) cudaFreeHost(h_streams_bridge);
      }
-@@ -1993,6 +1999,19 @@ struct NcEngine::Impl {
+@@ -1617,6 +1630,24 @@ struct NcEngine::Impl {
+         return true;
+     }
+ 
++    bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, int max_ctx,
++                         bool kv_int8, std::string& err) {
++        dc.kv_int8 = kv_int8;
++        if (kv_int8) {
++            if (!(dc.k_cache_q8     = g.dev_alloc<int8_t>((size_t)max_ctx * cfg.head_dim, err))) return false;
++            if (!(dc.v_cache_q8     = g.dev_alloc<int8_t>((size_t)max_ctx * cfg.head_dim, err))) return false;
++            if (!(dc.idx_k_cache_q8 = g.dev_alloc<int8_t>((size_t)max_ctx * cfg.dsa_head_dim, err))) return false;
++            if (!(dc.k_scale        = g.dev_alloc<float>((size_t)max_ctx, err))) return false;
++            if (!(dc.v_scale        = g.dev_alloc<float>((size_t)max_ctx, err))) return false;
++            if (!(dc.idx_k_scale    = g.dev_alloc<float>((size_t)max_ctx, err))) return false;
++        } else {
++            if (!(dc.k_cache     = g.dev_alloc<__nv_bfloat16>((size_t)max_ctx * cfg.head_dim, err))) return false;
++            if (!(dc.v_cache     = g.dev_alloc<__nv_bfloat16>((size_t)max_ctx * cfg.head_dim, err))) return false;
++            if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)max_ctx * cfg.dsa_head_dim, err))) return false;
++        }
++        return true;
++    }
++
+     void run_dsa_mixer(GpuCtx& g, const DsaWeights& d, DsaCache& c, const NcConfig& cfg,
+                        const __nv_bfloat16* x_in, __nv_bfloat16* x_out, int pos_start, int T,
+                        const uint8_t* x_q8_pre = nullptr) {
+@@ -1671,9 +1702,19 @@ struct NcEngine::Impl {
+             nc_linear(g.cublas, x_in, d.idx_wk, g.d_idx_k, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8);
+         }
+ 
+-        nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream);
++        if (c.kv_int8) {
++            nc_kv_cache_append_q8(p_k, p_v, c.k_cache_q8, c.v_cache_q8, c.k_scale, c.v_scale,
++                                  pos_start, T, cfg.head_dim, g.stream);
++        } else {
++            nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream);
++        }
+         nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, T, idx_k_dim, cfg.dsa_norm_eps, g.stream);
+-        nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream);
++        if (c.kv_int8) {
++            nc_idx_k_cache_append_q8(g.d_idx_kn, c.idx_k_cache_q8, c.idx_k_scale,
++                                     pos_start, T, idx_k_dim, g.stream);
++        } else {
++            nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream);
++        }
+ 
+         const int32_t* sparse_ptr = nullptr;
+         if (pos_start + T > cfg.dsa_topk) {
+@@ -1686,13 +1727,23 @@ struct NcEngine::Impl {
+             const int idx_q_stride = cfg.dsa_n_heads * cfg.dsa_head_dim;
+             for (int t0 = 0; t0 < T; t0 += GpuCtx::IDX_TILE) {
+                 const int tc = std::min(GpuCtx::IDX_TILE, T - t0);
+-                nc_dsa_indexer_topk(g.d_idx_q + (size_t)t0 * idx_q_stride,
+-                                    p_iw + (size_t)t0 * idx_w_dim,
+-                                    c.idx_k_cache,
+-                                    g.d_idx_scores,
+-                                    g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
+-                                    pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
+-                                    g.stream, g.d_idx_topk_scratch);
++                if (c.kv_int8) {
++                    nc_dsa_indexer_topk_q8(g.d_idx_q + (size_t)t0 * idx_q_stride,
++                                           p_iw + (size_t)t0 * idx_w_dim,
++                                           c.idx_k_cache_q8, c.idx_k_scale,
++                                           g.d_idx_scores,
++                                           g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
++                                           pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
++                                           g.stream, g.d_idx_topk_scratch);
++                } else {
++                    nc_dsa_indexer_topk(g.d_idx_q + (size_t)t0 * idx_q_stride,
++                                        p_iw + (size_t)t0 * idx_w_dim,
++                                        c.idx_k_cache,
++                                        g.d_idx_scores,
++                                        g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
++                                        pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
++                                        g.stream, g.d_idx_topk_scratch);
++                }
+             }
+             sparse_ptr = g.d_idx_topk;
+         }
+@@ -1700,9 +1751,16 @@ struct NcEngine::Impl {
+         const int mqa_max_kv = sparse_ptr ? cfg.dsa_topk : (pos_start + T);
+         const bool mqa_uses_merge = (cfg.head_dim != 256 || (cfg.n_heads & 15) != 0) || (T == 1 && mqa_max_kv >= 512);
+         uint8_t* wo_q8 = (T == 1 && mqa_uses_merge && nc_qtype_is_kquant(d.wo.qtype)) ? g.d_act_q8 : nullptr;
+-        nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
+-                         g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
+-                         pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8);
++        if (c.kv_int8) {
++            nc_mqa_attention_q8(p_q, c.k_cache_q8, c.v_cache_q8, c.k_scale, c.v_scale,
++                                sparse_ptr, cfg.dsa_topk,
++                                g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
++                                pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8);
++        } else {
++            nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
++                             g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
++                             pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8);
++        }
+         nc_linear(g.cublas, g.d_dsa_o, d.wo, x_out, T, g.d_fp8_deq, g.stream, wo_q8, g.d_act_q8);
+     }
+ 
+@@ -1993,6 +2051,19 @@ struct NcEngine::Impl {
                  }
              }
          } else {
@@ -56,7 +171,7 @@ index 937a525..dcbc549 100644
              if (g.h2d_groups_pending) {
                  cudaEventSynchronize(g.ev_h2d_groups);
                  g.h2d_groups_pending = false;
-@@ -2057,7 +2076,8 @@ struct NcEngine::Impl {
+@@ -2057,7 +2128,8 @@ struct NcEngine::Impl {
                  }
                  for (const auto& kv : hot) plan.promote_candidates.push_back(kv.second);
              }
@@ -66,7 +181,7 @@ index 937a525..dcbc549 100644
              int tok_off = 0, grp_cnt = 0;
              int p_tok_off = 0, p_grp_cnt = 0;
              for (int e = 0; e < E; ++e) {
-@@ -2389,9 +2409,17 @@ struct NcEngine::Impl {
+@@ -2389,9 +2461,17 @@ struct NcEngine::Impl {
                         int T, __nv_bfloat16* out_h, bool overlap_cpu, int promote_thresh, NcStats& stats) {
          if (T <= 0) return;
          const int H = cfg.dim;
@@ -85,7 +200,7 @@ index 937a525..dcbc549 100644
  
          nc_rmsnorm_bf16(gl.d_emb_in, m.norm_e, gl.d_normed, T, H, cfg.norm_eps, gl.stream);
          nc_rmsnorm_bf16(prev_h, m.norm_h, gl.d_ffn_in, T, H, cfg.norm_eps, gl.stream);
-@@ -2427,10 +2455,287 @@ struct NcEngine::Impl {
+@@ -2427,10 +2507,287 @@ struct NcEngine::Impl {
          }
      }
  
@@ -373,7 +488,7 @@ index 937a525..dcbc549 100644
  };
  
  NcEngine::NcEngine() : impl_(std::make_unique<Impl>()) {}
-@@ -2450,6 +2755,7 @@ void NcEngine::unload() {
+@@ -2450,6 +2807,7 @@ void NcEngine::unload() {
          cudaEventDestroy(impl_->mtp.moe.promo_ev);
          impl_->mtp.moe.promo_ev = nullptr;
      }
@@ -381,7 +496,7 @@ index 937a525..dcbc549 100644
      if (impl_->peer.active()) impl_->peer.free_all(impl_->gpus.empty() ? 0 : impl_->gpus[0].dev_id);
      for (auto& g : impl_->gpus) g.free_all();
      impl_->gpus.clear();
-@@ -2468,6 +2774,7 @@ void NcEngine::unload() {
+@@ -2468,6 +2826,7 @@ void NcEngine::unload() {
      impl_->checkpoints.clear();
      cur_pos_ = 0;
      active_tokens_.clear();
@@ -389,7 +504,48 @@ index 937a525..dcbc549 100644
  }
  
  bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
-@@ -3158,6 +3465,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+@@ -2812,9 +3171,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+             } else {
+                 if (!impl_->gguf_load_dsa(g, bpref, cfg_, bw.dsa, err)) return false;
+                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
+-                if (!(dc.k_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+-                if (!(dc.v_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+-                if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.dsa_head_dim, err))) return false;
++                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts.max_ctx, opts.kv_int8, err)) return false;
+             }
+ 
+             if (spec.ffn == FfnKind::DENSE) {
+@@ -2877,9 +3234,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+             } else {
+                 if (!impl_->load_dsa(g, mpref + ".attention", cfg_, bw.dsa, err)) return false;
+                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
+-                if (!(dc.k_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+-                if (!(dc.v_cache     = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+-                if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.dsa_head_dim, err))) return false;
++                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts.max_ctx, opts.kv_int8, err)) return false;
+             }
+ 
+             if (spec.ffn == FfnKind::DENSE) {
+@@ -2935,9 +3290,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+             if (!impl_->load_dsa(gl, "mtp_layers.0.attention", cfg_, m.dsa, err)) return false;
+             if (!impl_->upload_bf16(gl, "mtp_layers.0.ffn_norm.weight", H, m.ffn_norm, err)) return false;
+             if (!impl_->load_moe_dense_only(gl, "mtp_layers.0", cfg_, false, m.moe, err)) return false;
+-            if (!(m.cache.k_cache     = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+-            if (!(m.cache.v_cache     = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.head_dim, err))) return false;
+-            if (!(m.cache.idx_k_cache = gl.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg_.dsa_head_dim, err))) return false;
++            if (!impl_->alloc_dsa_cache(gl, m.cache, cfg_, opts.max_ctx, opts.kv_int8, err)) return false;
+             if (!(gl.d_mtp_concat     = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * 2 * H, err))) return false;
+             if (!(gl.d_mtp_x          = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+             if (!(gl.d_mtp_res        = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+@@ -3130,6 +3483,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+                      load_s, impl_->cpu_pool->num_threads(), active_mxfp4_cpu_isa(), strata::quant::sk::active_sk_isa(),
+                      impl_->fp8_linear_count, impl_->kquant_linear_count, impl_->kquant_expert_count, impl_->sk_expert_count,
+                      (int)impl_->p2p_ok, (int)opts.shortcut_overlap, opts.promote_thresh, (int)impl_->mtp.loaded);
++        std::fprintf(stderr, "[nc] KV cache mode: %s\n", opts.kv_int8 ? "INT8 (per-token symmetric, fp32 scale)" : "BF16");
+         for (int gi = 0; gi < n_gpus; ++gi) {
+             const auto& g = impl_->gpus[(size_t)gi];
+             std::fprintf(stderr, "[nc]   GPU %d (%s, sm_%d %s, blocks %d..%d): dense=%.2f GiB, kv+scratch=%.2f GiB, experts=%.2f GiB (%d/%d slots/MoE = %.1f%%)\n",
+@@ -3158,6 +3512,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
  void NcEngine::reset_state() {
      cur_pos_ = 0;
      active_tokens_.clear();
@@ -397,7 +553,7 @@ index 937a525..dcbc549 100644
      for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
          const auto& bw = impl_->blocks[(size_t)b];
          auto& g = impl_->gpus[(size_t)bw.gpu_slot];
-@@ -3177,17 +3485,33 @@ void NcEngine::reset_state() {
+@@ -3177,17 +3532,33 @@ void NcEngine::reset_state() {
      }
  }
  
@@ -433,7 +589,7 @@ index 937a525..dcbc549 100644
  
      const size_t q_bytes = (size_t)cfg_.gdp_q_dim() * 3 * 2;
      const size_t k_bytes = (size_t)cfg_.gdp_k_dim() * 3 * 2;
-@@ -3224,7 +3548,7 @@ bool NcEngine::save_prefix_checkpoint() {
+@@ -3224,7 +3595,7 @@ bool NcEngine::save_prefix_checkpoint() {
      }
  
      for (auto& existing : impl_->checkpoints) {
@@ -442,7 +598,7 @@ index 937a525..dcbc549 100644
              existing = std::move(cp);
              return true;
          }
-@@ -3311,6 +3635,89 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
+@@ -3311,6 +3682,89 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
      cur_pos_ = best->pos;
      if (impl_->mtp.loaded) impl_->mtp.pos = best->mtp_pos;
      active_tokens_ = best->tokens;
@@ -532,7 +688,7 @@ index 937a525..dcbc549 100644
      return best->pos;
  }
  
-@@ -3319,7 +3726,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
+@@ -3319,7 +3773,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                                std::vector<float>* out_last_logits,
                                int* out_greedy_id,
                                std::string& err) {
@@ -541,23 +697,23 @@ index 937a525..dcbc549 100644
  }
  
  bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
-@@ -3327,10 +3734,27 @@ bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
+@@ -3327,10 +3781,27 @@ bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                         std::vector<float>* out_last_logits,
                                         int* out_greedy_id,
                                         std::string& err) {
 -    return forward_input_impl(nullptr, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err);
 +    return forward_input_impl(nullptr, emb_bf16, nullptr, T, need_full_logits, out_last_logits, out_greedy_id, err);
- }
- 
--bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
++}
++
 +bool NcEngine::forward_embeddings_bf16_tagged(const uint16_t* emb_bf16, int T, const uint64_t* tags,
 +                                              bool need_full_logits,
 +                                              std::vector<float>* out_last_logits,
 +                                              int* out_greedy_id,
 +                                              std::string& err) {
 +    return forward_input_impl(nullptr, emb_bf16, tags, T, need_full_logits, out_last_logits, out_greedy_id, err);
-+}
-+
+ }
+ 
+-bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
 +bool NcEngine::embed_tokens_bf16(const int* token_ids, int T, uint16_t* out_bf16, std::string& err) {
 +    if (!impl_ || !token_ids || !out_bf16 || T <= 0) {
 +        err = "embed_tokens_bf16: invalid arguments";
@@ -571,7 +727,7 @@ index 937a525..dcbc549 100644
                                    bool need_full_logits,
                                    std::vector<float>* out_last_logits,
                                    int* out_greedy_id,
-@@ -3360,6 +3784,18 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
+@@ -3360,6 +3831,18 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
          } else {
              std::memcpy(impl_->h_emb_stage, emb_bf16 + (size_t)done * H, (size_t)chunk * H * sizeof(uint16_t));
          }
@@ -590,7 +746,7 @@ index 937a525..dcbc549 100644
          auto& g0 = impl_->gpus[0];
          NC_CUDA_CHECK(cudaSetDevice(g0.dev_id));
          NC_CUDA_CHECK(cudaMemcpyAsync(g0.d_emb_in, impl_->h_emb_stage,
-@@ -3473,27 +3909,42 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
+@@ -3473,27 +3956,42 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
              }
          }
  
@@ -647,7 +803,7 @@ index 937a525..dcbc549 100644
                  }
              }
          }
-@@ -3504,7 +3955,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
+@@ -3504,7 +4002,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
  
          done += chunk;
          for (int ci = 0; ci < chunk; ++ci) {
@@ -658,7 +814,105 @@ index 937a525..dcbc549 100644
          }
  
          if (is_last_chunk) {
-@@ -3646,6 +4099,7 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
+@@ -3544,6 +4044,97 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
+     return true;
+ }
+ 
++namespace {
++
++struct NcDist {
++    std::vector<int> ids;
++    std::vector<float> probs;
++};
++
++// Apply the same temperature / min-p / top-k / top-p transform as sample_logits() (nc_main.cpp)
++// and return the kept normalized distribution as a compact (id, prob) list. Keeping this
++// identical to the client sampler is what makes speculative sampling with temperature > 0
++// distribution-exact. `cands` and `tmp` are reusable scratch buffers.
++void nc_logits_to_dist(const float* logits, int V, float temp, float top_p, float min_p, int top_k,
++                       std::vector<std::pair<float, int>>& cands, std::vector<double>& tmp, NcDist& out) {
++    out.ids.clear();
++    out.probs.clear();
++    if (V <= 0) return;
++    int best = 0;
++    float max_l = logits[0];
++    for (int i = 1; i < V; ++i) {
++        if (logits[(size_t)i] > max_l) { max_l = logits[(size_t)i]; best = i; }
++    }
++    if (!(temp > 0.0f)) { out.ids.push_back(best); out.probs.push_back(1.0f); return; }
++    const float inv_t = 1.0f / temp;
++    float cut = -1e30f;
++    if (min_p > 0.0f && min_p < 1.0f) cut = max_l + temp * std::log(min_p);
++    cands.clear();
++    for (int i = 0; i < V; ++i) {
++        const float l = logits[(size_t)i];
++        if (l >= cut) cands.emplace_back(l, i);
++    }
++    if (cands.empty()) { out.ids.push_back(best); out.probs.push_back(1.0f); return; }
++    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++    size_t n = cands.size();
++    if (top_k > 0 && n > (size_t)top_k) n = (size_t)top_k;
++    tmp.resize(n);
++    double sum = 0.0;
++    for (size_t i = 0; i < n; ++i) {
++        tmp[i] = std::exp((double)((cands[i].first - max_l) * inv_t));
++        sum += tmp[i];
++    }
++    if (!(sum > 0.0)) { out.ids.push_back(best); out.probs.push_back(1.0f); return; }
++    const double inv_sum = 1.0 / sum;
++    for (size_t i = 0; i < n; ++i) tmp[i] *= inv_sum;
++    size_t keep = n;
++    if (top_p > 0.0f && top_p < 1.0f) {
++        double cum = 0.0;
++        for (size_t i = 0; i < n; ++i) {
++            cum += tmp[i];
++            if (cum >= (double)top_p) { keep = i + 1; break; }
++        }
++    }
++    double kept_sum = 0.0;
++    for (size_t i = 0; i < keep; ++i) kept_sum += tmp[i];
++    if (!(kept_sum > 0.0)) { out.ids.push_back(best); out.probs.push_back(1.0f); return; }
++    const double inv_keep = 1.0 / kept_sum;
++    out.ids.reserve(keep);
++    out.probs.reserve(keep);
++    for (size_t i = 0; i < keep; ++i) {
++        out.ids.push_back(cands[i].second);
++        out.probs.push_back((float)(tmp[i] * inv_keep));
++    }
++}
++
++int nc_sample_dist(const NcDist& d, std::mt19937_64& rng, float* picked_prob = nullptr) {
++    std::uniform_real_distribution<double> u01(0.0, 1.0);
++    const double r = u01(rng);
++    double acc = 0.0;
++    for (size_t i = 0; i < d.ids.size(); ++i) {
++        acc += (double)d.probs[i];
++        if (r <= acc) {
++            if (picked_prob) *picked_prob = d.probs[i];
++            return d.ids[i];
++        }
++    }
++    if (!d.ids.empty()) {
++        if (picked_prob) *picked_prob = d.probs.back();
++        return d.ids.back();
++    }
++    if (picked_prob) *picked_prob = 1.0f;
++    return 0;
++}
++
++float nc_dist_lookup(const NcDist& d, int tok) {
++    for (size_t i = 0; i < d.ids.size(); ++i) {
++        if (d.ids[i] == tok) return d.probs[i];
++    }
++    return 0.0f;
++}
++
++}  // namespace
++
+ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err) {
+     out_tokens.clear();
+     depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions
+@@ -3646,6 +4237,7 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
          }
          cur_pos_ = saved_pos + accepted + 1;
          active_tokens_.resize((size_t)cur_pos_);
@@ -666,11 +920,206 @@ index 937a525..dcbc549 100644
          NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
          cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)accepted * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
          m.pos = saved_mtp_pos + accepted + 1;
+@@ -3662,4 +4254,178 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
+     return true;
+ }
+ 
++bool NcEngine::step_mtp_sample(int last_token, int depth, float temp, float top_p, float min_p, int top_k,
++                               std::mt19937_64& rng, std::vector<int>& out_tokens, std::string& err) {
++    out_tokens.clear();
++    depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1)));
++    if (opts_.max_chunk > 1) depth = std::min(depth, opts_.max_chunk - 1);
++    const int V = cfg_.vocab_size;
++    std::vector<std::pair<float, int>> cands;
++    cands.reserve(8192);
++    std::vector<double> tmp;
++    tmp.reserve(8192);
++
++    auto fallback_plain = [&]() -> bool {
++        std::vector<float> logits;
++        int nxt = 0;
++        if (!forward_tokens(&last_token, 1, true, &logits, &nxt, err)) return false;
++        NcDist d;
++        nc_logits_to_dist(logits.data(), (int)logits.size(), temp, top_p, min_p, top_k, cands, tmp, d);
++        out_tokens.push_back(nc_sample_dist(d, rng));
++        return true;
++    };
++    if (!impl_->mtp.loaded || depth <= 0) return fallback_plain();
++
++    const int H = cfg_.dim;
++    auto& gl = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
++    auto& m = impl_->mtp;
++    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
++
++    const int saved_pos = cur_pos_;
++    const int saved_mtp_pos = m.pos;
++
++    // 1. Draft up to `depth` tokens sequentially; sample each from the tempered MTP head
++    //    distribution q_i and keep q_i (compact) plus q_i(x_i) for verification.
++    std::vector<int> draft_ids;
++    std::vector<NcDist> q_dists;
++    std::vector<float> draft_qprob;
++    draft_ids.reserve((size_t)depth);
++    q_dists.reserve((size_t)depth);
++    draft_qprob.reserve((size_t)depth);
++    std::vector<float> host_logits((size_t)V);
++    int cur_tok = last_token;
++    __nv_bfloat16* cur_h = gl.d_saved_last_h;
++    for (int d = 0; d < depth; ++d) {
++        if (m.pos >= opts_.max_ctx) break;
++        impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
++                            opts_.shortcut_overlap, opts_.promote_thresh, stats_);
++        cur_h = gl.d_final_h;
++        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8);
++        cudaMemcpyAsync(host_logits.data(), gl.d_logits, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
++        cudaStreamSynchronize(gl.stream);
++        NcDist qd;
++        nc_logits_to_dist(host_logits.data(), V, temp, top_p, min_p, top_k, cands, tmp, qd);
++        float qp = 0.0f;
++        const int tok = nc_sample_dist(qd, rng, &qp);
++        draft_ids.push_back(tok);
++        q_dists.push_back(std::move(qd));
++        draft_qprob.push_back(qp);
++        cur_tok = tok;
++    }
++    if (draft_ids.empty()) return fallback_plain();
++
++    // 2. Single batched trunk verify pass on [last_token, draft_0, ..., draft_{k-1}].
++    const bool old_mtp_flag = m.loaded;
++    m.loaded = false;
++    impl_->record_gdp_hist = true;
++    std::vector<int> verify_in;
++    verify_in.reserve(1 + draft_ids.size());
++    verify_in.push_back(last_token);
++    for (int d : draft_ids) verify_in.push_back(d);
++    const int Vlen = (int)verify_in.size();
++    const bool ok = forward_tokens(verify_in.data(), Vlen, false, nullptr, nullptr, err);
++    impl_->record_gdp_hist = false;
++    m.loaded = old_mtp_flag;
++    if (!ok) return false;
++
++    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
++    nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8);
++    std::vector<float> target_logits((size_t)Vlen * (size_t)V);
++    cudaMemcpyAsync(target_logits.data(), gl.d_logits, target_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
++    cudaStreamSynchronize(gl.stream);
++
++    // 3. Speculative acceptance: accept draft x with min(1, p(x)/q(x)); on rejection emit a
++    //    token sampled from the normalized residual max(0, p - q). All accepted -> bonus token
++    //    sampled from the target distribution of the final verify row.
++    int accepted = 0;
++    NcDist pdist;
++    std::vector<float> qmap;
++    NcDist residual;
++    std::uniform_real_distribution<double> u01(0.0, 1.0);
++    for (int d = 0; d < (int)draft_ids.size(); ++d) {
++        nc_logits_to_dist(target_logits.data() + (size_t)d * (size_t)V, V, temp, top_p, min_p, top_k,
++                          cands, tmp, pdist);
++        const int x = draft_ids[(size_t)d];
++        const double px = (double)nc_dist_lookup(pdist, x);
++        const double qx = (double)draft_qprob[(size_t)d];
++        const double accept_prob = (qx > 0.0) ? std::min(1.0, px / qx) : 0.0;
++        if (u01(rng) < accept_prob) {
++            out_tokens.push_back(x);
++            accepted++;
++            continue;
++        }
++        // rejection: residual support is the target support; q lookup via dense scratch map
++        if (qmap.empty()) qmap.assign((size_t)V, 0.0f);
++        else std::fill(qmap.begin(), qmap.end(), 0.0f);
++        const NcDist& qd = q_dists[(size_t)d];
++        for (size_t i = 0; i < qd.ids.size(); ++i) qmap[(size_t)qd.ids[i]] = qd.probs[i];
++        residual.ids.clear();
++        residual.probs.clear();
++        residual.ids.reserve(pdist.ids.size());
++        residual.probs.reserve(pdist.ids.size());
++        double rsum = 0.0;
++        for (size_t i = 0; i < pdist.ids.size(); ++i) {
++            const double dv = (double)pdist.probs[i] - (double)qmap[(size_t)pdist.ids[i]];
++            if (dv > 0.0) {
++                residual.ids.push_back(pdist.ids[i]);
++                residual.probs.push_back((float)dv);
++                rsum += dv;
++            }
++        }
++        int repl = -1;
++        if (rsum > 0.0) {
++            const double inv_r = 1.0 / rsum;
++            for (auto& rp : residual.probs) rp = (float)((double)rp * inv_r);
++            repl = nc_sample_dist(residual, rng);
++        } else {
++            repl = nc_sample_dist(pdist, rng);
++        }
++        out_tokens.push_back(repl);
++        break;
++    }
++    if (accepted == (int)draft_ids.size()) {
++        nc_logits_to_dist(target_logits.data() + (size_t)draft_ids.size() * (size_t)V, V,
++                          temp, top_p, min_p, top_k, cands, tmp, pdist);
++        out_tokens.push_back(nc_sample_dist(pdist, rng));
++    }
++
++    stats_.mtp_drafted += (uint64_t)draft_ids.size();
++    stats_.mtp_accepted += (uint64_t)accepted;
++    stats_.mtp_steps += 1;
++
++    // 4. ZERO-REPLAY on-device GDP state rollback to exact index `accepted`
++    if (accepted < (int)draft_ids.size()) {
++        const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3;
++        const size_t k_sz = (size_t)cfg_.gdp_k_dim() * 3;
++        const size_t v_sz = (size_t)cfg_.gdp_v_dim() * 3;
++        const size_t s_sz = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim;
++        for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
++            const auto& bw = impl_->blocks[(size_t)b];
++            if (bw.spec.mixer != MixerKind::GDP) continue;
++            auto& g = impl_->gpus[(size_t)bw.gpu_slot];
++            cudaSetDevice(g.dev_id);
++            auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
++            cudaMemcpyAsync(gs.q_conv, gs.q_conv_hist + (size_t)accepted * q_sz, q_sz * 2, cudaMemcpyDeviceToDevice, g.stream);
++            cudaMemcpyAsync(gs.k_conv, gs.k_conv_hist + (size_t)accepted * k_sz, k_sz * 2, cudaMemcpyDeviceToDevice, g.stream);
++            cudaMemcpyAsync(gs.v_conv, gs.v_conv_hist + (size_t)accepted * v_sz, v_sz * 2, cudaMemcpyDeviceToDevice, g.stream);
++            cudaMemcpyAsync(gs.ssm,    gs.ssm_hist    + (size_t)accepted * s_sz, s_sz * 4, cudaMemcpyDeviceToDevice, g.stream);
++        }
++        cur_pos_ = saved_pos + accepted + 1;
++        active_tokens_.resize((size_t)cur_pos_);
++        if (active_tags_.size() > (size_t)cur_pos_) active_tags_.resize((size_t)cur_pos_);
++        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
++        cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)accepted * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
++        m.pos = saved_mtp_pos + accepted + 1;
++    } else {
++        // All drafts accepted + bonus token: fill the one missing MTP KV slot.
++        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
++        m.pos = saved_mtp_pos + accepted;
++        if (m.pos < opts_.max_ctx && accepted > 0) {
++            impl_->run_mtp_step(gl, cfg_, draft_ids.back(), gl.d_final_h + (size_t)(accepted - 1) * H,
++                                gl.d_mtp_x, false, 0, stats_);
++        }
++    }
++    return true;
++}
++
+ }  // namespace strata::nemochonk
 diff --git a/engine/src/nemochonk/nc_engine.hpp b/engine/src/nemochonk/nc_engine.hpp
-index 227802b..6a7fcfd 100644
+index 227802b..d06ef01 100644
 --- a/engine/src/nemochonk/nc_engine.hpp
 +++ b/engine/src/nemochonk/nc_engine.hpp
-@@ -95,6 +95,12 @@ public:
+@@ -12,6 +12,7 @@
+ 
+ #include <cstdint>
+ #include <memory>
++#include <random>
+ #include <string>
+ #include <vector>
+ 
+@@ -25,6 +26,7 @@ struct NcEngineOpts {
+     int split_block = -1;               // -1 = auto balanced split across gpu_ids
+     int max_ctx = 8192;                 // max KV context length
+     int max_chunk = 256;                // max prefill chunk size
++    bool kv_int8 = false;               // INT8 DSA KV cache (halves KV VRAM; default BF16)
+     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
+     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
+     int cpu_threads = 0;                // 0 = auto
+@@ -95,6 +97,12 @@ public:
      // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
      int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
  
@@ -683,7 +1132,7 @@ index 227802b..6a7fcfd 100644
      // Process a batch of tokens (prefill chunk or single decode token).
      // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
      // or runs fast GPU argmax and returns greedy token ID in out_greedy_id.
-@@ -112,6 +118,20 @@ public:
+@@ -112,12 +120,35 @@ public:
                                   int* out_greedy_id,
                                   std::string& err);
  
@@ -704,7 +1153,22 @@ index 227802b..6a7fcfd 100644
      // Optional MTP draft + target verification step (when load_mtp=true).
      // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
      // drafts up to `depth` tokens, verifies them in one trunk batch, rolls back state for rejected tokens,
-@@ -126,7 +146,7 @@ public:
+     // and appends all accepted tokens (plus bonus token) to `out_tokens`.
+     bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
+ 
++    // Speculative MTP draft + verification for sampling (temperature > 0). Drafts are sampled
++    // from the MTP head distribution using the same transform as sample_logits() (temperature,
++    // min-p, top-k, top-p); each draft x with proposal q(x) is accepted with probability
++    // min(1, p(x)/q(x)) against the target distribution p, otherwise a replacement token is
++    // sampled from the normalized residual max(0, p - q). After all drafts are accepted the
++    // bonus token is sampled from the last target distribution.
++    bool step_mtp_sample(int last_token, int depth, float temp, float top_p, float min_p, int top_k,
++                         std::mt19937_64& rng, std::vector<int>& out_tokens, std::string& err);
++
+     const NcConfig& config() const { return cfg_; }
+     const NcPlacementSummary& placement() const { return placement_; }
+     const NcStats& stats() const { return stats_; }
+@@ -126,7 +157,7 @@ public:
      int max_ctx() const { return opts_.max_ctx; }
  
  private:
@@ -713,7 +1177,7 @@ index 227802b..6a7fcfd 100644
                              bool need_full_logits,
                              std::vector<float>* out_last_logits,
                              int* out_greedy_id,
-@@ -140,6 +160,7 @@ private:
+@@ -140,6 +171,7 @@ private:
      NcStats stats_;
      int cur_pos_ = 0;
      std::vector<int> active_tokens_;
@@ -722,26 +1186,922 @@ index 227802b..6a7fcfd 100644
  
  }  // namespace strata::nemochonk
 diff --git a/engine/src/nemochonk/nc_http_server.hpp b/engine/src/nemochonk/nc_http_server.hpp
-index 814d0e6..0bb90dd 100644
+index 814d0e6..765c9ae 100644
 --- a/engine/src/nemochonk/nc_http_server.hpp
 +++ b/engine/src/nemochonk/nc_http_server.hpp
-@@ -4,6 +4,7 @@
+@@ -2,22 +2,36 @@
+ // Connects directly to Strata Web UI (app/host openai-chat provider), strata bench, and any OpenAI client with zero third-party deps.
+ #pragma once
  
++#ifndef NEMOCHONK_VERSION
++#define NEMOCHONK_VERSION "0.1.85"
++#endif
++
  #include "nc_engine.hpp"
  #include "nc_tekken.hpp"
 +#include "nc_vision_bridge.hpp"
  
  #include <algorithm>
++#include <atomic>
  #include <chrono>
-@@ -58,6 +59,7 @@ struct NcHttpServerConfig {
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <ctime>
++#include <fstream>
+ #include <functional>
+ #include <map>
++#include <mutex>
+ #include <random>
+ #include <sstream>
+ #include <string>
++#include <thread>
+ #include <vector>
++#ifndef _WIN32
++#include <sys/stat.h>
++#include <dlfcn.h>
++#endif
+ 
+ #ifdef _WIN32
+ #  ifndef WIN32_LEAN_AND_MEAN
+@@ -57,7 +71,9 @@ struct NcHttpServerConfig {
+     float default_min_p = 0.005f;
      int default_top_k = 0;
      uint64_t default_seed = 42;
-     int default_max_tokens = 2048;
+-    int default_max_tokens = 2048;
++    int default_max_tokens = 0;   // 0 = no cap: generate until EOS or max_ctx fills (room)
 +    ncvision::VisionCfg vision;   // multimodal image support (mmproj + encoder settings)
++    std::string webui_dir;        // optional static Web UI directory (index.html + web/ + fonts/)
  };
  
  using NcSampleFn = std::function<int(const std::vector<float>&, float, float, float, int, std::mt19937_64&)>;
-@@ -624,11 +626,50 @@ inline int run_openai_http_server(NcEngine& eng,
+@@ -262,6 +278,89 @@ static inline std::string json_escape(const std::string& in) {
+     return out;
+ }
+ 
++// Serialize a parsed JSON value back to compact JSON (used to pass OpenAI `tools` schemas
++// verbatim into the [AVAILABLE_TOOLS] prompt block, and to flatten non-string arguments).
++static inline void jval_to_json(const JVal& v, std::string& out) {
++    switch (v.type) {
++        case JVal::Null: out += "null"; break;
++        case JVal::Bool: out += v.b ? "true" : "false"; break;
++        case JVal::Num: {
++            if (std::isfinite(v.n) && v.n == (double)(long long)v.n &&
++                v.n >= -9.0e15 && v.n <= 9.0e15) {
++                out += std::to_string((long long)v.n);
++            } else {
++                char buf[48];
++                std::snprintf(buf, sizeof(buf), "%.15g", v.n);
++                out += buf;
++            }
++            break;
++        }
++        case JVal::Str:
++            out += '"';
++            out += json_escape(v.s);
++            out += '"';
++            break;
++        case JVal::Arr: {
++            out += '[';
++            for (size_t i = 0; i < v.arr.size(); ++i) {
++                if (i) out += ',';
++                jval_to_json(v.arr[i], out);
++            }
++            out += ']';
++            break;
++        }
++        case JVal::Obj: {
++            out += '{';
++            bool first = true;
++            for (const auto& kv : v.obj) {
++                if (!first) out += ',';
++                first = false;
++                out += '"';
++                out += json_escape(kv.first);
++                out += "\":";
++                jval_to_json(kv.second, out);
++            }
++            out += '}';
++            break;
++        }
++    }
++}
++
++// Index one past the closing brace of a complete JSON object at s[from..], or 0 if incomplete.
++static inline size_t nc_scan_json_object_end(const std::string& s, size_t from = 0) {
++    size_t i = from;
++    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
++    if (i >= s.size() || s[i] != '{') return 0;
++    int depth = 0;
++    bool in_str = false, esc = false;
++    for (size_t k = i; k < s.size(); ++k) {
++        const char c = s[k];
++        if (in_str) {
++            if (esc) esc = false;
++            else if (c == '\\') esc = true;
++            else if (c == '"') in_str = false;
++        } else if (c == '"') {
++            in_str = true;
++        } else if (c == '{') {
++            ++depth;
++        } else if (c == '}') {
++            if (--depth == 0) return k + 1;
++        }
++    }
++    return 0;
++}
++
++// Length of the longest suffix of `s` that is a strict prefix of `tag` (needs more bytes).
++static inline size_t nc_tag_suffix_len(const std::string& s, const char* tag) {
++    const size_t n = std::strlen(tag);
++    if (n <= 1) return 0;
++    const size_t lim = std::min(s.size(), n - 1);
++    for (size_t l = lim; l >= 1; --l) {
++        if (s.compare(s.size() - l, l, tag, l) == 0) return l;
++    }
++    return 0;
++}
++
+ // Split any incomplete trailing UTF-8 multibyte sequence into `pending` so every SSE chunk is 100% valid UTF-8.
+ static inline std::string flush_complete_utf8(std::string& pending) {
+     if (pending.empty()) return {};
+@@ -319,6 +418,49 @@ static inline void send_json_response(nc_sock_t fd, int status_code, const char*
+     send_str(fd, oss.str());
+ }
+ 
++static inline bool http_read_file(const std::string& path, std::string& out) {
++    std::ifstream f(path, std::ios::binary);
++    if (!f) return false;
++    f.seekg(0, std::ios::end);
++    std::streamoff n = f.tellg();
++    if (n < 0 || n > 64 * 1024 * 1024) return false;
++    f.seekg(0, std::ios::beg);
++    out.resize((size_t)n);
++    if (n > 0) f.read(&out[0], (std::streamsize)n);
++    return (bool)f;
++}
++
++static inline void send_asset_response(nc_sock_t fd, const std::string& ctype,
++                                       const std::string& cache, const std::string& body) {
++    std::ostringstream oss;
++    oss << "HTTP/1.1 200 OK\r\n"
++        << "Content-Type: " << ctype << "\r\n"
++        << "Cache-Control: " << cache << "\r\n"
++        << "Content-Length: " << body.size() << "\r\n"
++        << "Connection: close\r\n\r\n";
++    const std::string hdr = oss.str();
++    if (send_all(fd, hdr.data(), hdr.size()) && !body.empty()) send_all(fd, body.data(), body.size());
++}
++
++static inline bool nc_dir_has_index(const std::string& dir) {
++    if (dir.empty()) return false;
++    std::ifstream f(dir + "/index.html", std::ios::binary);
++    return f.good();
++}
++
++// --webui-dir / $NC_WEBUI_DIR, else the first of tools/web, web, serve/web with an index.html
++static inline std::string resolve_webui_root(const std::string& configured) {
++    std::string root = configured;
++    if (root.empty()) {
++        if (const char* e = std::getenv("NC_WEBUI_DIR")) root = e;
++    }
++    if (!root.empty()) return nc_dir_has_index(root) ? root : "";
++    for (const char* cand : {"tools/web", "web", "serve/web"}) {
++        if (nc_dir_has_index(cand)) return cand;
++    }
++    return "";
++}
++
+ struct HttpRequest {
+     std::string method;
+     std::string path;
+@@ -458,6 +600,337 @@ static inline std::string extract_message_text(const JVal& content_val) {
+     return {};
+ }
+ 
++// ---------------------------------------------------------------------------
++// Lightweight host/GPU monitor sampling for the Web UI's Monitor and About tabs
++// (nvidia-smi + /proc; cached for ~1 s; POSIX hosts only, nulls elsewhere)
++// ---------------------------------------------------------------------------
++struct NcHwGpu { int index = 0; double util = 0.0, mem_used = 0.0, temp = 0.0; };
++struct NcHwSample {
++    bool valid = false;
++    std::vector<NcHwGpu> gpus;
++    double gpu_util = 0.0, gpu_mem_used = 0.0, gpu_mem_total = 0.0, gpu_temp = 0.0;
++    double gpu_power = 0.0, gpu_power_limit = 0.0;
++    double pcie_gen = 0.0, pcie_width = 0.0;
++    double cpu = 0.0, ram_used = 0.0, ram_total = 0.0;
++    double disk_read_mb = 0.0, disk_write_mb = 0.0;
++};
++
++static inline double nc_mono_now() {
++    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++#ifndef _WIN32
++static inline std::string nc_trim_copy(std::string s) {
++    size_t a = s.find_first_not_of(" \t\r\n");
++    if (a == std::string::npos) return "";
++    size_t b = s.find_last_not_of(" \t\r\n");
++    return s.substr(a, b - a + 1);
++}
++static inline bool nc_parse_num(const std::string& s, double& out) {
++    if (s.empty()) return false;
++    char* end = nullptr;
++    double v = std::strtod(s.c_str(), &end);
++    if (end == s.c_str()) return false;
++    while (*end == ' ' || *end == '\t') ++end;
++    if (*end != '\0') return false;
++    out = v;
++    return true;
++}
++static inline double nc_cpu_percent() {
++    static std::mutex mu;
++    static bool have_prev = false;
++    static unsigned long long prev_busy = 0, prev_total = 0;
++    std::lock_guard<std::mutex> lk(mu);
++    FILE* f = std::fopen("/proc/stat", "r");
++    if (!f) return 0.0;
++    char line[512] = {0};
++    const bool got = std::fgets(line, sizeof(line), f) != nullptr;
++    std::fclose(f);
++    if (!got) return 0.0;
++    unsigned long long v[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++    const int n = std::sscanf(line, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
++                              &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
++    if (n < 4) return 0.0;
++    unsigned long long total = 0, idle = v[3] + v[4];
++    for (int i = 0; i < 8; ++i) total += v[i];
++    if (!have_prev) { have_prev = true; prev_busy = total - idle; prev_total = total; return 0.0; }
++    const unsigned long long dt = total - prev_total, db = (total - idle) - prev_busy;
++    prev_busy = total - idle; prev_total = total;
++    return dt > 0 ? (100.0 * (double)db / (double)dt) : 0.0;
++}
++static inline void nc_mem_info(double& total, double& used) {
++    FILE* f = std::fopen("/proc/meminfo", "r");
++    if (!f) return;
++    char line[256];
++    double mem_total_kb = 0, avail_kb = 0;
++    while (std::fgets(line, sizeof(line), f)) {
++        if (std::strncmp(line, "MemTotal:", 9) == 0) mem_total_kb = std::atof(line + 9);
++        else if (std::strncmp(line, "MemAvailable:", 13) == 0) avail_kb = std::atof(line + 13);
++    }
++    std::fclose(f);
++    if (mem_total_kb > 0) {
++        total = mem_total_kb * 1024.0;
++        used = std::max(0.0, mem_total_kb - avail_kb) * 1024.0;
++    }
++}
++static inline void nc_disk_io(double& read_mb, double& write_mb) {
++    static std::mutex mu;
++    static bool have_prev = false;
++    static double prev_r = 0, prev_w = 0, prev_t = 0;
++    std::lock_guard<std::mutex> lk(mu);
++    double r = 0, w = 0;
++    FILE* f = std::fopen("/proc/diskstats", "r");
++    if (f) {
++        char line[512];
++        while (std::fgets(line, sizeof(line), f)) {
++            int major = 0, minor = 0;
++            char dev[64] = {0};
++            unsigned long long rd_sectors = 0, wr_sectors = 0;
++            const int n = std::sscanf(line, "%d %d %63s %*u %*u %llu %*u %*u %*u %llu",
++                                      &major, &minor, dev, &rd_sectors, &wr_sectors);
++            if (n < 5) continue;
++            std::string sp = std::string("/sys/block/") + dev;
++            struct stat st {};
++            if (::stat(sp.c_str(), &st) != 0) continue;   // partitions / loops excluded
++            r += (double)rd_sectors * 512.0;
++            w += (double)wr_sectors * 512.0;
++        }
++        std::fclose(f);
++    }
++    const double now = nc_mono_now();
++    if (have_prev && now > prev_t) {
++        const double dt = now - prev_t;
++        read_mb = std::max(0.0, (r - prev_r) / dt / 1e6);
++        write_mb = std::max(0.0, (w - prev_w) / dt / 1e6);
++    }
++    have_prev = true; prev_r = r; prev_w = w; prev_t = now;
++}
++static inline void nc_sample_gpus(NcHwSample& s) {
++    FILE* p = ::popen("nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total,"
++                      "temperature.gpu,power.draw,power.limit,pcie.link.gen.current,"
++                      "pcie.link.width.current --format=csv,noheader,nounits 2>/dev/null", "r");
++    if (!p) return;
++    char line[512];
++    while (std::fgets(line, sizeof(line), p)) {
++        std::vector<std::string> flds;
++        std::string cur;
++        for (const char* c = line; *c; ++c) {
++            if (*c == ',') { flds.push_back(nc_trim_copy(cur)); cur.clear(); }
++            else if (*c != '\n' && *c != '\r') cur += *c;
++        }
++        flds.push_back(nc_trim_copy(cur));
++        if (flds.size() < 9) continue;
++        auto num = [&](size_t i, double& out) { return nc_parse_num(flds[i], out); };
++        double idx = 0, util = 0, used = 0, total = 0, temp = 0, pwr = 0, plim = 0, gen = 0, wid = 0;
++        if (!num(0, idx)) continue;
++        num(1, util); num(2, used); num(3, total); num(4, temp);
++        num(5, pwr); num(6, plim); num(7, gen); num(8, wid);
++        NcHwGpu g;
++        g.index = (int)idx; g.util = util;
++        g.mem_used = used * 1024.0 * 1024.0; g.temp = temp;
++        s.gpus.push_back(g);
++        s.gpu_util += util;
++        s.gpu_mem_used += g.mem_used;
++        s.gpu_mem_total += total * 1024.0 * 1024.0;
++        s.gpu_temp = std::max(s.gpu_temp, temp);
++        s.gpu_power += pwr;
++        s.gpu_power_limit += plim;
++        s.pcie_gen = gen;
++        s.pcie_width = wid;
++    }
++    ::pclose(p);
++    if (!s.gpus.empty()) {
++        s.gpu_util /= (double)s.gpus.size();
++        s.valid = true;
++    }
++}
++static inline std::string nc_query_gpu_name(int& count) {
++    count = 0;
++    FILE* p = ::popen("nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null", "r");
++    if (!p) return "";
++    char line[256];
++    std::string first;
++    while (std::fgets(line, sizeof(line), p)) {
++        std::string n = nc_trim_copy(line);
++        if (n.empty()) continue;
++        if (first.empty()) first = n;
++        ++count;
++    }
++    ::pclose(p);
++    return first;
++}
++static inline std::string nc_cpu_model_name() {
++    FILE* f = std::fopen("/proc/cpuinfo", "r");
++    if (!f) return "";
++    char line[256];
++    std::string out;
++    while (std::fgets(line, sizeof(line), f)) {
++        std::string l(line);
++        const bool is_model = l.rfind("model name", 0) == 0;
++        const bool is_cpu = l.rfind("cpu", 0) == 0 && l.find(':') != std::string::npos;
++        if (is_model || is_cpu) {
++            size_t c = l.find(':');
++            if (c != std::string::npos) {
++                out = nc_trim_copy(l.substr(c + 1));
++                if (!out.empty()) break;
++            }
++        }
++    }
++    std::fclose(f);
++    return out;
++}
++#endif
++
++#ifndef _WIN32
++// NVML through dlopen: in-process GPU sampling (no nvidia-smi process spawn / fork of the
++// large CUDA address space, which stalls request threads for ~1 s on POWER9).
++struct NcNvml {
++    void* lib = nullptr;
++    int (*init_v2)() = nullptr;
++    int (*dev_count)(unsigned int*) = nullptr;
++    int (*handle_by_idx)(unsigned int, void**) = nullptr;
++    int (*get_name)(void*, char*, unsigned int) = nullptr;
++    int (*get_util)(void*, unsigned int*, unsigned int*) = nullptr;
++    int (*get_mem)(void*, unsigned long long*, unsigned long long*, unsigned long long*) = nullptr;
++    int (*get_temp)(void*, int, unsigned int*) = nullptr;
++    int (*get_power)(void*, unsigned int*) = nullptr;
++    int (*get_plimit)(void*, unsigned int*) = nullptr;
++    int (*get_pcie_gen)(void*, unsigned int*) = nullptr;
++    int (*get_pcie_width)(void*, unsigned int*) = nullptr;
++
++    bool load() {
++        lib = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
++        if (!lib) lib = ::dlopen("libnvidia-ml.so", RTLD_LAZY | RTLD_LOCAL);
++        if (!lib) return false;
++        auto sym = [&](const char* n) -> void* { return ::dlsym(lib, n); };
++        init_v2 = reinterpret_cast<decltype(init_v2)>(sym("nvmlInit_v2"));
++        dev_count = reinterpret_cast<decltype(dev_count)>(sym("nvmlDeviceGetCount_v2"));
++        handle_by_idx = reinterpret_cast<decltype(handle_by_idx)>(sym("nvmlDeviceGetHandleByIndex_v2"));
++        get_name = reinterpret_cast<decltype(get_name)>(sym("nvmlDeviceGetName"));
++        get_util = reinterpret_cast<decltype(get_util)>(sym("nvmlDeviceGetUtilizationRates"));
++        get_mem = reinterpret_cast<decltype(get_mem)>(sym("nvmlDeviceGetMemoryInfo"));
++        get_temp = reinterpret_cast<decltype(get_temp)>(sym("nvmlDeviceGetTemperature"));
++        get_power = reinterpret_cast<decltype(get_power)>(sym("nvmlDeviceGetPowerUsage"));
++        get_plimit = reinterpret_cast<decltype(get_plimit)>(sym("nvmlDeviceGetEnforcedPowerLimit"));
++        get_pcie_gen = reinterpret_cast<decltype(get_pcie_gen)>(sym("nvmlDeviceGetCurrPcieLinkGeneration"));
++        get_pcie_width = reinterpret_cast<decltype(get_pcie_width)>(sym("nvmlDeviceGetCurrPcieLinkWidth"));
++        if (!init_v2 || !dev_count || !handle_by_idx) return false;
++        return init_v2() == 0;
++    }
++
++    bool sample(NcHwSample& s, std::string* gpu_name_out, int* gpu_count_out) {
++        if (!init_v2) return false;
++        unsigned int n = 0;
++        if (dev_count(&n) != 0 || n == 0) return false;
++        if (gpu_count_out) *gpu_count_out = (int)n;
++        std::string nm;
++        for (unsigned int i = 0; i < n; ++i) {
++            void* dev = nullptr;
++            if (handle_by_idx(i, &dev) != 0 || !dev) continue;
++            NcHwGpu g;
++            g.index = (int)i;
++            unsigned int util = 0, memutil = 0;
++            if (get_util && get_util(dev, &util, &memutil) == 0) g.util = (double)util;
++            unsigned long long total = 0, freeb = 0, used = 0;
++            if (get_mem && get_mem(dev, &total, &freeb, &used) == 0) g.mem_used = (double)used;
++            unsigned int temp = 0;
++            if (get_temp && get_temp(dev, 0, &temp) == 0) g.temp = (double)temp;
++            s.gpus.push_back(g);
++            s.gpu_util += g.util;
++            s.gpu_mem_used += g.mem_used;
++            s.gpu_mem_total += (double)total;
++            s.gpu_temp = std::max(s.gpu_temp, g.temp);
++            unsigned int mw = 0;
++            if (get_power && get_power(dev, &mw) == 0) s.gpu_power += (double)mw / 1000.0;
++            if (get_plimit && get_plimit(dev, &mw) == 0) s.gpu_power_limit += (double)mw / 1000.0;
++            if (i == 0) {
++                unsigned int gen = 0, wid = 0;
++                if (get_pcie_gen && get_pcie_gen(dev, &gen) == 0) s.pcie_gen = (double)gen;
++                if (get_pcie_width && get_pcie_width(dev, &wid) == 0) s.pcie_width = (double)wid;
++                if (get_name) {
++                    char buf[96] = {0};
++                    if (get_name(dev, buf, sizeof(buf)) == 0) nm = buf;
++                }
++            }
++        }
++        if (!s.gpus.empty()) {
++            s.gpu_util /= (double)s.gpus.size();
++            s.valid = true;
++        }
++        if (gpu_name_out) *gpu_name_out = nm;
++        return s.valid;
++    }
++};
++#endif
++
++struct NcMonitor {
++    std::mutex mu;
++    NcHwSample cached;
++#ifndef _WIN32
++    NcNvml nvml;
++    bool have_nvml = false;
++#endif
++    std::string gpu_name, cpu_name;
++    int gpu_count = 0;
++    int threads = 1;
++    double ram_total = 0.0;
++
++    // Static host info + a background refresher thread. nvidia-smi can take ~1 s on POWER9,
++    // so sampling never happens on an HTTP worker path; /metrics reads the last snapshot.
++    void init() {
++#ifndef _WIN32
++        have_nvml = nvml.load();
++        if (have_nvml) {
++            NcHwSample probe;
++            nvml.sample(probe, &gpu_name, &gpu_count);
++            if (probe.valid) {
++                std::lock_guard<std::mutex> lk(mu);
++                cached = probe;
++            }
++        }
++        if (gpu_name.empty()) gpu_name = nc_query_gpu_name(gpu_count);
++        if (gpu_count > 1) gpu_name += " \xC3\x97" + std::to_string(gpu_count);
++        cpu_name = nc_cpu_model_name();
++        const long n = ::sysconf(_SC_NPROCESSORS_ONLN);
++        if (n > 0) threads = (int)n;
++        double tot = 0, used = 0;
++        nc_mem_info(tot, used);
++        ram_total = tot;
++        // prime the first sample synchronously (fast enough right after model load)
++        refresh_once();
++        std::thread([this]() {
++            for (;;) {
++                std::this_thread::sleep_for(std::chrono::milliseconds(900));
++                refresh_once();
++            }
++        }).detach();
++#endif
++    }
++    void refresh_once() {
++#ifndef _WIN32
++        NcHwSample s;
++        if (!(have_nvml && nvml.sample(s, nullptr, nullptr))) nc_sample_gpus(s);
++        s.cpu = nc_cpu_percent();
++        double tot = 0, used = 0;
++        nc_mem_info(tot, used);
++        s.ram_total = tot;
++        s.ram_used = used;
++        nc_disk_io(s.disk_read_mb, s.disk_write_mb);
++        std::lock_guard<std::mutex> lk(mu);
++        cached = s;
++#endif
++    }
++    NcHwSample sample() {
++        std::lock_guard<std::mutex> lk(mu);
++        return cached;
++    }
++};
++
++static inline void nc_hist_push(std::vector<double>& v, double x) {
++    v.push_back(x);
++    if (v.size() > 60) v.erase(v.begin());
++}
++
+ } // namespace http_detail
+ 
+ inline int run_openai_http_server(NcEngine& eng,
+@@ -514,6 +987,12 @@ inline int run_openai_http_server(NcEngine& eng,
+         model_id = (sl == std::string::npos) ? p : p.substr(sl + 1);
+         if (model_id.empty()) model_id = "nemochonk-nano-95b";
+     }
++    const bool vision_ready = [&]() {
++        if (scfg.vision.mmproj.empty()) return false;
++        std::ifstream f(scfg.vision.mmproj, std::ios::binary);
++        return f.good();
++    }();
++    const std::string webui_root = resolve_webui_root(scfg.webui_dir);
+ 
+     std::fprintf(stderr,
+         "[nc-http] OpenAI-compatible HTTP+SSE server listening on http://%s:%d/v1\n"
+@@ -522,19 +1001,55 @@ inline int run_openai_http_server(NcEngine& eng,
+         scfg.host.c_str(), scfg.port, model_id.c_str(), pl.num_gpus, opts.peer_device,
+         (int)pl.mtp_loaded, opts.mtp_depth, opts.max_ctx, pl.total_vram_experts, pl.total_moe_experts,
+         scfg.host.c_str(), scfg.port);
++    if (!webui_root.empty())
++        std::fprintf(stderr, "[nc-http] Strata Web UI: http://%s:%d/ (static root: %s)\n",
++                     scfg.host.c_str(), scfg.port, webui_root.c_str());
++    else
++        std::fprintf(stderr, "[nc-http] Web UI disabled: no index.html (use --webui-dir or $NC_WEBUI_DIR)\n");
+     std::fflush(stderr);
+ 
+-    uint64_t req_counter = 0;
+-
+-    for (;;) {
+-        sockaddr_in cli_addr{};
+-#ifdef _WIN32
+-        int cli_len = sizeof(cli_addr);
+-#else
+-        socklen_t cli_len = sizeof(cli_addr);
+-#endif
+-        nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
+-        if (cli == NC_INVALID_SOCK) continue;
++    std::atomic<uint64_t> req_counter{0};
++
++    struct UiReqRec {
++        time_t time = 0;
++        int prompt_tokens = 0, reused = 0, output_tokens = 0;
++        double prompt_ms = 0.0, decode_tok_s = 0.0, hit_rate = 0.0, duration_s = 0.0;
++        std::string finish;
++    };
++    struct UiDefaults {
++        bool active = false;
++        bool has_temp = false, has_top_p = false, has_top_k = false, has_max = false, has_seed = false, has_reason = false;
++        float temperature = 0.0f, top_p = 0.95f;
++        int top_k = 0, max_tokens = 0;
++        uint64_t seed = 0;
++        std::string reason;
++    };
++    struct UiLive {
++        std::string state = "idle";
++        int prompt_tokens = 0, prompt_read = 0, prompt_total = 0, generated = 0, max_tokens = 0;
++        double tok_s = 0.0, prefill_tok_s_mean = 0.0;
++    };
++    std::mutex ui_mu, engine_mu;
++    std::atomic<int> chat_waiting{0};
++    UiDefaults shared_defs;
++    UiLive live;
++    std::vector<UiReqRec> recent_reqs;
++    std::vector<double> hist_tok_s, hist_prefill;
++    std::vector<double> hist_gpu_util, hist_gpu_mem_used, hist_gpu_temp, hist_gpu_power, hist_cpu, hist_disk_read;
++    double last_hist_ts = 0.0;
++    const double ui_since = (double)std::time(nullptr);
++    int total_reqs = 0;
++    long long total_prompt = 0, total_reused = 0, total_output = 0;
++    double total_prompt_ms = 0.0, total_decode_ms = 0.0;
++    NcMonitor mon;
++    mon.init();
++    double expert_vram_gib = 0.0;
++    for (double g : pl.expert_vram_gib) expert_vram_gib += g;
++    const int expert_cache_mib = (int)std::llround(expert_vram_gib * 1024.0);
++
++    // One thread per connection: static/WebUI/monitor endpoints answer while a chat request is
++    // generating; chat completions are serialized on engine_mu (single engine instance).
++    auto handle_conn = [&](nc_sock_t cli) {
+         int nodelay = 1;
+         ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+ #ifdef _WIN32
+@@ -550,7 +1065,7 @@ inline int run_openai_http_server(NcEngine& eng,
+         HttpRequest req;
+         if (!read_http_request(cli, req)) {
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         if (req.method == "OPTIONS") {
+@@ -562,7 +1077,47 @@ inline int run_openai_http_server(NcEngine& eng,
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
+             send_str(cli, resp);
+             nc_close_sock(cli);
+-            continue;
++            return;
++        }
++
++        // Static Strata Web UI (ported from upstream serve/web): / -> index.html, /web/*, /fonts/*
++        if (req.method == "GET" && !webui_root.empty()) {
++            std::string fpath, ctype, cache = "no-cache";
++            if (req.path == "/" || req.path == "/index.html") {
++                fpath = webui_root + "/index.html";
++                ctype = "text/html; charset=utf-8";
++            } else if (req.path.rfind("/web/", 0) == 0) {
++                std::string name = req.path.substr(5);
++                const bool ok_name = !name.empty() && name.find('/') == std::string::npos &&
++                                     name.find('\\') == std::string::npos && name.find("..") == std::string::npos;
++                size_t dot = name.rfind('.');
++                std::string ext = (dot == std::string::npos) ? "" : name.substr(dot);
++                if (ok_name) {
++                    if (ext == ".css") ctype = "text/css; charset=utf-8";
++                    else if (ext == ".js") ctype = "text/javascript; charset=utf-8";
++                    else if (ext == ".svg") ctype = "image/svg+xml";
++                    else if (ext == ".html") ctype = "text/html; charset=utf-8";
++                    else if (ext == ".woff2") ctype = "font/woff2";
++                }
++                if (!ctype.empty()) fpath = webui_root + "/" + name;
++            } else if (req.path.rfind("/fonts/", 0) == 0) {
++                std::string name = req.path.substr(7);
++                const bool ok_name = !name.empty() && name.find('/') == std::string::npos &&
++                                     name.find('\\') == std::string::npos && name.find("..") == std::string::npos &&
++                                     name.size() > 6 && name.compare(name.size() - 6, 6, ".woff2") == 0;
++                if (ok_name) {
++                    fpath = webui_root + "/fonts/" + name;
++                    ctype = "font/woff2";
++                    cache = "max-age=86400";
++                }
++            }
++            if (!fpath.empty()) {
++                std::string body;
++                if (http_read_file(fpath, body)) send_asset_response(cli, ctype, cache, body);
++                else send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"not found\",\"type\":\"not_found\"}}");
++                nc_close_sock(cli);
++                return;
++            }
+         }
+ 
+         if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
+@@ -576,10 +1131,14 @@ inline int run_openai_http_server(NcEngine& eng,
+                 << ",\"max_ctx\":" << opts.max_ctx
+                 << ",\"vram_experts\":" << pl.total_vram_experts
+                 << ",\"total_experts\":" << pl.total_moe_experts
+-                << ",\"requests_served\":" << req_counter << "}";
++                << ",\"requests_served\":" << req_counter.load()
++                << ",\"max_context\":" << opts.max_ctx
++                << ",\"images\":" << (vision_ready ? "true" : "false")
++                << ",\"image_generation\":false,\"api_key\":false,\"loaded\":true"
++                << ",\"service\":\"strata-nemochonk\",\"webui\":" << (webui_root.empty() ? "false" : "true") << "}";
+             send_json_response(cli, 200, "OK", oss.str());
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         if (req.method == "GET" && req.path == "/props") {
+@@ -589,7 +1148,7 @@ inline int run_openai_http_server(NcEngine& eng,
+                 << json_escape(model_id) << "\"}";
+             send_json_response(cli, 200, "OK", oss.str());
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
+@@ -598,54 +1157,350 @@ inline int run_openai_http_server(NcEngine& eng,
+                 << "\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"strata-nemochonk\"}]}";
+             send_json_response(cli, 200, "OK", oss.str());
+             nc_close_sock(cli);
+-            continue;
++            return;
++        }
++
++        if (req.method == "GET" && req.path == "/mcp") {
++            send_json_response(cli, 200, "OK", "{\"servers\":[],\"tools\":0}");
++            nc_close_sock(cli);
++            return;
++        }
++
++        if (req.method == "GET" && req.path == "/settings") {
++            UiDefaults sd;
++            { std::lock_guard<std::mutex> lk(ui_mu); sd = shared_defs; }
++            std::ostringstream oss;
++            oss << "{\"shared\":" << (sd.active ? "true" : "false") << ",\"defaults\":";
++            if (sd.active) {
++                oss << "{";
++                bool first = true;
++                auto sep = [&]() { if (!first) oss << ","; first = false; };
++                if (sd.has_reason) { sep(); oss << "\"reasoning_effort\":\"" << json_escape(sd.reason) << "\""; }
++                if (sd.has_temp) { sep(); oss << "\"temperature\":" << sd.temperature; }
++                if (sd.has_top_p) { sep(); oss << "\"top_p\":" << sd.top_p; }
++                if (sd.has_top_k) { sep(); oss << "\"top_k\":" << sd.top_k; }
++                if (sd.has_max) { sep(); oss << "\"max_tokens\":" << sd.max_tokens; }
++                if (sd.has_seed) { sep(); oss << "\"seed\":" << sd.seed; }
++                oss << "}";
++            } else {
++                oss << "null";
++            }
++            oss << "}";
++            send_json_response(cli, 200, "OK", oss.str());
++            nc_close_sock(cli);
++            return;
++        }
++
++        if (req.method == "POST" && req.path == "/settings") {
++            JVal jb;
++            JParser sp{req.body, 0};
++            UiDefaults nd;
++            if (sp.parse_value(jb) && jb.type == JVal::Obj) {
++                const JVal* d = jb.get("defaults");
++                if (d && d->type == JVal::Obj) {
++                    nd.active = true;
++                    if (const auto* v = d->get("temperature")) { nd.has_temp = true; nd.temperature = (float)v->as_num(0.0); }
++                    if (const auto* v = d->get("top_p")) { nd.has_top_p = true; nd.top_p = (float)v->as_num(0.95); }
++                    if (const auto* v = d->get("top_k")) { nd.has_top_k = true; nd.top_k = v->as_int(0); }
++                    if (const auto* v = d->get("max_tokens")) { nd.has_max = true; nd.max_tokens = v->as_int(0); }
++                    if (const auto* v = d->get("seed")) { nd.has_seed = true; nd.seed = (uint64_t)std::llround(v->as_num(42.0)); }
++                    if (const auto* v = d->get("reasoning_effort")) { nd.has_reason = true; nd.reason = v->as_str(); }
++                }
++            }
++            bool active = false;
++            {
++                std::lock_guard<std::mutex> lk(ui_mu);
++                shared_defs = nd;
++                active = shared_defs.active;
++            }
++            std::string out = std::string("{\"shared\":") + (active ? "true" : "false") + "}";
++            send_json_response(cli, 200, "OK", out);
++            nc_close_sock(cli);
++            return;
++        }
++
++        if (req.method == "GET" && req.path == "/metrics") {
++            const NcHwSample hw = mon.sample();
++            const double now = nc_mono_now();
++            std::ostringstream oss;
++            {
++                std::lock_guard<std::mutex> lk(ui_mu);
++                if (now - last_hist_ts >= 0.85) {
++                    last_hist_ts = now;
++                    nc_hist_push(hist_gpu_util, hw.valid ? hw.gpu_util : 0.0);
++                    nc_hist_push(hist_gpu_mem_used, hw.valid ? hw.gpu_mem_used : 0.0);
++                    nc_hist_push(hist_gpu_temp, hw.valid ? hw.gpu_temp : 0.0);
++                    nc_hist_push(hist_gpu_power, hw.valid ? hw.gpu_power : 0.0);
++                    nc_hist_push(hist_cpu, hw.valid ? hw.cpu : 0.0);
++                    nc_hist_push(hist_disk_read, hw.valid ? hw.disk_read_mb : 0.0);
++                    const double cur_tok = (live.state == "generating") ? live.tok_s : 0.0;
++                    const double cur_prefill = (live.state == "reading" || live.state == "generating")
++                                             ? live.prefill_tok_s_mean : 0.0;
++                    nc_hist_push(hist_tok_s, cur_tok);
++                    nc_hist_push(hist_prefill, cur_prefill);
++                }
++                oss << "{\"live\":{\"state\":\"" << live.state << "\",\"queued\":" << chat_waiting.load()
++                    << ",\"tok_s\":" << live.tok_s
++                    << ",\"prompt_tokens\":" << live.prompt_tokens
++                    << ",\"prompt_read\":" << live.prompt_read
++                    << ",\"prompt_total\":" << live.prompt_total
++                    << ",\"generated\":" << live.generated
++                    << ",\"max_tokens\":" << live.max_tokens
++                    << ",\"prefill_tok_s_mean\":" << live.prefill_tok_s_mean << "}";
++                oss << ",\"hardware\":{";
++                if (hw.valid) {
++                    oss << "\"gpus\":[";
++                    for (size_t i = 0; i < hw.gpus.size(); ++i) {
++                        const auto& g = hw.gpus[i];
++                        if (i) oss << ",";
++                        oss << "{\"index\":" << g.index << ",\"util\":" << g.util
++                            << ",\"mem_used\":" << g.mem_used << ",\"temp\":" << g.temp << "}";
++                    }
++                    oss << "],\"gpu_util\":" << hw.gpu_util
++                        << ",\"gpu_mem_used\":" << hw.gpu_mem_used
++                        << ",\"gpu_mem_total\":" << hw.gpu_mem_total
++                        << ",\"gpu_temp\":" << hw.gpu_temp
++                        << ",\"gpu_power\":" << hw.gpu_power
++                        << ",\"gpu_power_limit\":" << hw.gpu_power_limit
++                        << ",\"gpu_pcie_gen\":" << hw.pcie_gen
++                        << ",\"gpu_pcie_width\":" << hw.pcie_width
++                        << ",\"cpu\":" << hw.cpu
++                        << ",\"ram_used\":" << hw.ram_used
++                        << ",\"ram_total\":" << hw.ram_total
++                        << ",\"disk_read_mb\":" << hw.disk_read_mb
++                        << ",\"disk_write_mb\":" << hw.disk_write_mb;
++                } else {
++                    oss << "\"gpus\":[],\"gpu_util\":null,\"gpu_mem_used\":null,\"gpu_mem_total\":null"
++                        << ",\"gpu_temp\":null,\"gpu_power\":null,\"gpu_power_limit\":null"
++                        << ",\"cpu\":null,\"ram_used\":null,\"ram_total\":null"
++                        << ",\"disk_read_mb\":null,\"disk_write_mb\":null";
++                }
++                oss << "}";
++                oss << ",\"hardware_static\":{\"gpu_name\":\"" << json_escape(mon.gpu_name)
++                    << "\",\"gpu_note\":\"\",\"cpu_name\":\"" << json_escape(mon.cpu_name)
++                    << "\",\"cores\":" << mon.threads << ",\"threads\":" << mon.threads
++                    << ",\"psutil\":true}";
++                oss << ",\"engine\":{\"model\":\"" << json_escape(model_id) << "\""
++                    << ",\"version\":\"" << NEMOCHONK_VERSION << "\""
++                    << ",\"max_context\":" << opts.max_ctx
++                    << ",\"kv\":\"" << (opts.kv_int8 ? "int8" : "bf16") << "\",\"kv_resident\":0"
++                    << ",\"expert_slots\":" << pl.total_vram_experts
++                    << ",\"expert_cache_mib\":" << expert_cache_mib
++                    << ",\"images\":" << (vision_ready ? "true" : "false")
++                    << ",\"spec\":" << (pl.mtp_loaded ? "true" : "false")
++                    << ",\"mtp_max\":" << (pl.mtp_loaded ? (opts.mtp_depth + 1) : 0)
++                    << ",\"lookup\":false,\"cvec\":0}";
++                bool first_arr = true;
++                auto arr = [&](const char* key, const std::vector<double>& v) {
++                    if (!first_arr) oss << ",";
++                    first_arr = false;
++                    oss << "\"" << key << "\":[";
++                    for (size_t i = 0; i < v.size(); ++i) { if (i) oss << ","; oss << v[i]; }
++                    oss << "]";
++                };
++                oss << ",\"history\":{";
++                arr("tok_s", hist_tok_s);
++                arr("prefill_tok_s_mean", hist_prefill);
++                arr("gpu_util", hist_gpu_util);
++                arr("gpu_mem_used", hist_gpu_mem_used);
++                arr("gpu_temp", hist_gpu_temp);
++                arr("gpu_power", hist_gpu_power);
++                arr("cpu", hist_cpu);
++                arr("disk_read_mb", hist_disk_read);
++                oss << "}";
++                oss << ",\"requests\":[";
++                for (size_t k = 0; k < recent_reqs.size(); ++k) {
++                    const UiReqRec& r = recent_reqs[recent_reqs.size() - 1 - k];
++                    if (k) oss << ",";
++                    oss << "{\"time\":" << (long long)r.time
++                        << ",\"prompt_tokens\":" << r.prompt_tokens
++                        << ",\"reused\":" << r.reused
++                        << ",\"output_tokens\":" << r.output_tokens
++                        << ",\"prompt_ms\":" << r.prompt_ms
++                        << ",\"decode_tok_s\":" << r.decode_tok_s
++                        << ",\"hit_rate\":" << r.hit_rate
++                        << ",\"finish\":\"" << json_escape(r.finish) << "\""
++                        << ",\"duration_s\":" << r.duration_s << "}";
++                }
++                oss << "],\"totals\":{\"since\":" << (long long)ui_since
++                    << ",\"requests\":" << total_reqs
++                    << ",\"prompt_tokens\":" << total_prompt
++                    << ",\"reused\":" << total_reused
++                    << ",\"prompt_ms\":" << total_prompt_ms
++                    << ",\"output_tokens\":" << total_output
++                    << ",\"decode_ms\":" << total_decode_ms << "}"
++                    << ",\"requests_kept\":" << recent_reqs.size() << "}";
++            }
++            send_json_response(cli, 200, "OK", oss.str());
++            nc_close_sock(cli);
++            return;
+         }
+ 
+         if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/chat/completions")) {
+             send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}");
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
++        ++chat_waiting;
++        std::unique_lock<std::mutex> engine_lock(engine_mu);
++        --chat_waiting;
++        struct LiveGuard {
++            std::mutex* mu;
++            UiLive* lv;
++            ~LiveGuard() {
++                std::lock_guard<std::mutex> lk(*mu);
++                lv->state = "idle";
++                lv->prompt_tokens = lv->prompt_read = lv->prompt_total = 0;
++                lv->generated = 0; lv->max_tokens = 0;
++                lv->tok_s = 0.0;
++                lv->prefill_tok_s_mean = 0.0;
++            }
++        } live_guard{&ui_mu, &live};
++
+         JVal jreq;
+         JParser parser{req.body, 0};
+         if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
+             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}");
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         const JVal* jmsgs = jreq.get("messages");
+         if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
+             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}");
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
  
          std::vector<TekkenTokenizer::ChatMessage> msgs;
          msgs.reserve(jmsgs->arr.size());
@@ -791,13 +2151,104 @@ index 814d0e6..0bb90dd 100644
 +                }
 +            }
              if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
++            if (const auto* tcs = jm.get("tool_calls")) {
++                if (tcs->type == JVal::Arr) {
++                    for (const auto& it : tcs->arr) {
++                        if (it.type != JVal::Obj) continue;
++                        TekkenTokenizer::ChatMessage::ToolCall call;
++                        if (const auto* idv = it.get("id")) call.id = idv->as_str();
++                        const JVal* fn = it.get("function");
++                        if (fn && fn->type == JVal::Obj) {
++                            if (const auto* nv = fn->get("name")) call.name = nv->as_str();
++                            if (const auto* av = fn->get("arguments")) {
++                                if (av->type == JVal::Str) call.arguments = av->s;
++                                else jval_to_json(*av, call.arguments);
++                            }
++                        } else {   // legacy flat {name, arguments}
++                            if (const auto* nv = it.get("name")) call.name = nv->as_str();
++                            if (const auto* av = it.get("arguments")) {
++                                if (av->type == JVal::Str) call.arguments = av->s;
++                                else jval_to_json(*av, call.arguments);
++                            }
++                        }
++                        if (!call.name.empty()) {
++                            if (call.arguments.empty()) call.arguments = "{}";
++                            m.tool_calls.push_back(std::move(call));
++                        }
++                    }
++                }
++            }
++            if (const auto* tcid = jm.get("tool_call_id")) m.tool_call_id = tcid->as_str();
++            if (const auto* nm = jm.get("name")) m.name = nm->as_str();
              msgs.push_back(std::move(m));
          }
-@@ -665,13 +706,29 @@ inline int run_openai_http_server(NcEngine& eng,
+ 
++        // OpenAI `tools` -> Mistral v15 [AVAILABLE_TOOLS] block. tool_choice:"none" suppresses it.
++        std::string tools_json;
++        {
++            bool tools_allowed = true;
++            if (const auto* tc_choice = jreq.get("tool_choice")) {
++                if (tc_choice->type == JVal::Str && tc_choice->s == "none") tools_allowed = false;
++            }
++            if (tools_allowed) {
++                if (const auto* jtools = jreq.get("tools")) {
++                    if (jtools->type == JVal::Arr && !jtools->arr.empty()) {
++                        jval_to_json(*jtools, tools_json);
++                    }
++                } else if (const auto* jfns = jreq.get("functions")) {
++                    // legacy OpenAI `functions` list -> wrap as tools entries
++                    if (jfns->type == JVal::Arr && !jfns->arr.empty()) {
++                        std::string inner;
++                        for (size_t i = 0; i < jfns->arr.size(); ++i) {
++                            if (i) inner += ',';
++                            inner += "{\"type\":\"function\",\"function\":";
++                            jval_to_json(jfns->arr[i], inner);
++                            inner += '}';
++                        }
++                        tools_json = "[" + inner + "]";
++                    }
++                }
++            }
++        }
++
++        UiDefaults sdefs;
++        { std::lock_guard<std::mutex> lk(ui_mu); sdefs = shared_defs; }
++        const bool sdef = sdefs.active;
++
+         bool stream = jreq.get("stream") ? jreq.get("stream")->as_bool(false) : false;
+-        int max_tokens = scfg.default_max_tokens;
++        int max_tokens = (sdef && sdefs.has_max) ? sdefs.max_tokens : scfg.default_max_tokens;
+         if (const auto* mt = jreq.get("max_completion_tokens")) max_tokens = mt->as_int(max_tokens);
+         else if (const auto* mt2 = jreq.get("max_tokens")) max_tokens = mt2->as_int(max_tokens);
+-        if (max_tokens < 1) max_tokens = 1;
++        if (max_tokens < 0) max_tokens = 0;   // 0/negative = no explicit cap (use remaining context)
+ 
+-        float temp = jreq.get("temperature") ? (float)jreq.get("temperature")->as_num(scfg.default_temp) : scfg.default_temp;
+-        float top_p = jreq.get("top_p") ? (float)jreq.get("top_p")->as_num(scfg.default_top_p) : scfg.default_top_p;
++        float temp = (sdef && sdefs.has_temp) ? sdefs.temperature : scfg.default_temp;
++        if (const auto* v = jreq.get("temperature")) temp = (float)v->as_num(temp);
++        float top_p = (sdef && sdefs.has_top_p) ? sdefs.top_p : scfg.default_top_p;
++        if (const auto* v = jreq.get("top_p")) top_p = (float)v->as_num(top_p);
+         float min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg.default_min_p) : scfg.default_min_p;
+-        int top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
+-        uint64_t seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
++        int top_k = (sdef && sdefs.has_top_k) ? sdefs.top_k : scfg.default_top_k;
++        if (const auto* v = jreq.get("top_k")) top_k = v->as_int(top_k);
++        uint64_t seed = (sdef && sdefs.has_seed) ? sdefs.seed : scfg.default_seed;
++        if (const auto* v = jreq.get("seed")) seed = (uint64_t)std::llround(v->as_num((double)seed));
+ 
+-        std::string reasoning_effort = scfg.default_reasoning_effort;
++        std::string reasoning_effort = (sdef && sdefs.has_reason) ? sdefs.reason : scfg.default_reasoning_effort;
+         if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
+         if (const auto* ctk = jreq.get("chat_template_kwargs")) {
+             if (const auto* et = ctk->get("enable_thinking")) {
+@@ -664,75 +1519,149 @@ inline int run_openai_http_server(NcEngine& eng,
+             }
          }
  
-         std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort);
+-        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort);
 -        if ((int)prompt_ids.size() >= opts.max_ctx) {
++        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
 +        const bool has_images = !image_refs.empty();
 +        std::string err;
 +
@@ -808,7 +2259,7 @@ index 814d0e6..0bb90dd 100644
 +                send_json_response(cli, 400, "Bad Request",
 +                                   "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"invalid_request_error\"}}");
 +                nc_close_sock(cli);
-+                continue;
++                return;
 +            }
 +            prefill_T = vprefill.T;
 +            std::fprintf(stderr, "[nc-http] vision prefill: %d tokens (%d vision rows) from %zu image(s)\n",
@@ -818,16 +2269,21 @@ index 814d0e6..0bb90dd 100644
              send_json_response(cli, 400, "Bad Request",
                                 "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}");
              nc_close_sock(cli);
-             continue;
+-            continue;
++            return;
          }
 -        int room = opts.max_ctx - (int)prompt_ids.size();
-+        int room = opts.max_ctx - prefill_T;
-         if (max_tokens > room) max_tokens = room;
+-        if (max_tokens > room) max_tokens = room;
++        const int room = opts.max_ctx - prefill_T;
++        if (max_tokens <= 0 || max_tokens > room) max_tokens = room;
++        if (max_tokens < 1) max_tokens = 1;
  
-         ++req_counter;
-@@ -679,58 +736,72 @@ inline int run_openai_http_server(NcEngine& eng,
+-        ++req_counter;
++        const uint64_t req_seq = ++req_counter;
+         const int64_t created_ts = std::chrono::duration_cast<std::chrono::seconds>(
              std::chrono::system_clock::now().time_since_epoch()).count();
-         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
+-        std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
++        std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_seq);
  
 -        std::string err;
 -        const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
@@ -838,10 +2294,22 @@ index 814d0e6..0bb90dd 100644
              send_json_response(cli, 500, "Internal Server Error",
                                 "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
              nc_close_sock(cli);
-             continue;
+-            continue;
++            return;
++        }
++        const int delta_n = prefill_T - cache_n;
++        {
++            std::lock_guard<std::mutex> lk(ui_mu);
++            live.state = "reading";
++            live.prompt_tokens = prefill_T;
++            live.prompt_total = prefill_T;
++            live.prompt_read = cache_n;
++            live.generated = 0;
++            live.max_tokens = max_tokens;
++            live.tok_s = 0.0;
++            live.prefill_tok_s_mean = 0.0;
          }
 -        const int delta_n = (int)prompt_ids.size() - cache_n;
-+        const int delta_n = prefill_T - cache_n;
          eng.reset_stats();
          std::vector<float> logits;
          int next_id = 0;
@@ -864,10 +2332,31 @@ index 814d0e6..0bb90dd 100644
 -                                   "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
 -                nc_close_sock(cli);
 -                continue;
--            }
++        // Slice text prefill at max_chunk so the Web UI Monitor can show live prompt progress.
++        auto run_prefill_slice = [&](const int* ids, int n, bool final_part) -> bool {
++            const int slice = std::max(1, opts.max_chunk);
++            int off = 0;
++            while (off < n) {
++                const int cnt = std::min(slice, n - off);
++                const bool fin = final_part && (off + cnt == n);
++                const bool want_logits = fin && temp > 0.0f;
++                if (!eng.forward_tokens(ids + off, cnt, want_logits,
++                                        want_logits ? &logits : nullptr,
++                                        fin ? &next_id : nullptr, err)) return false;
++                off += cnt;
++                {
++                    std::lock_guard<std::mutex> lk(ui_mu);
++                    live.prompt_read = std::min(live.prompt_total, live.prompt_read + cnt);
++                    const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pp0).count();
++                    if (el > 0.1) live.prefill_tok_s_mean = (double)std::max(0, live.prompt_read - cache_n) / el;
++                }
+             }
 -            eng.save_prefix_checkpoint();
 -            if (!eng.forward_tokens(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
 -                                    temp > 0.0f, temp > 0.0f ? &logits : nullptr, &next_id, err)) {
++            return true;
++        };
++
 +        if (has_images) {
 +            // Mixed text+vision embedding prefill for the non-cached suffix.
 +            const int H = eng.config().dim;
@@ -877,8 +2366,11 @@ index 814d0e6..0bb90dd 100644
                  send_json_response(cli, 500, "Internal Server Error",
                                     "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
                  nc_close_sock(cli);
-                 continue;
+-                continue;
++                return;
              }
++            std::lock_guard<std::mutex> lk(ui_mu);
++            live.prompt_read = prefill_T;
          } else {
 -            if (!eng.forward_tokens(prompt_ids.data() + cache_n, delta_n, temp > 0.0f,
 -                                    temp > 0.0f ? &logits : nullptr, &next_id, err)) {
@@ -887,7 +2379,7 @@ index 814d0e6..0bb90dd 100644
 -                nc_close_sock(cli);
 -                continue;
 +            // Save a prefix checkpoint at the last turn boundary (EOS) or [/INST] so follow-up turns
-+            // and branched retries reuse the KV+GDP prefix even when Mistral v15 omits <think> on history.
++            // and branched retries reuse the KV+GDP prefix even when Mistral v15 omits thinking on history.
 +            int split_pos = 0;
 +            for (int i = (int)prompt_ids.size() - 2; i > cache_n; --i) {
 +                if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_EOS) { split_pos = i + 1; break; }
@@ -898,38 +2390,286 @@ index 814d0e6..0bb90dd 100644
 +                }
 +            }
 +            if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
-+                if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
++                if (!run_prefill_slice(prompt_ids.data() + cache_n, split_pos - cache_n, false)) {
 +                    send_json_response(cli, 500, "Internal Server Error",
 +                                       "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
 +                    nc_close_sock(cli);
-+                    continue;
++                    return;
 +                }
 +                eng.save_prefix_checkpoint();
-+                if (!eng.forward_tokens(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
-+                                        temp > 0.0f, temp > 0.0f ? &logits : nullptr, &next_id, err)) {
++                if (!run_prefill_slice(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos, true)) {
 +                    send_json_response(cli, 500, "Internal Server Error",
 +                                       "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
 +                    nc_close_sock(cli);
-+                    continue;
++                    return;
 +                }
 +            } else {
-+                if (!eng.forward_tokens(prompt_ids.data() + cache_n, delta_n, temp > 0.0f,
-+                                        temp > 0.0f ? &logits : nullptr, &next_id, err)) {
++                if (!run_prefill_slice(prompt_ids.data() + cache_n, delta_n, true)) {
 +                    send_json_response(cli, 500, "Internal Server Error",
 +                                       "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}");
 +                    nc_close_sock(cli);
-+                    continue;
++                    return;
 +                }
              }
          }
          auto t_pp1 = std::chrono::steady_clock::now();
          double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
 -        if ((int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
++        const double pp_tps_now = (double)delta_n / std::max(pp_ms / 1000.0, 1e-9);
 +        if (prefill_T >= 16) eng.save_prefix_checkpoint();
          std::mt19937_64 rng(seed);
          if (temp > 0.0f) next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
++        {
++            std::lock_guard<std::mutex> lk(ui_mu);
++            live.state = "generating";
++            live.prompt_read = prefill_T;
++            live.generated = 0;
++            live.max_tokens = max_tokens;
++            live.tok_s = 0.0;
++            live.prefill_tok_s_mean = pp_tps_now;
++        }
  
-@@ -852,7 +923,7 @@ inline int run_openai_http_server(NcEngine& eng,
+         bool client_alive = true;
+         if (stream) {
+@@ -775,6 +1704,156 @@ inline int run_openai_http_server(NcEngine& eng,
+             return send_str(cli, ev.str());
+         };
+ 
++        // ---- Mistral v15 tool-call stream parser: [TOOL_CALLS]name[ARGS]{json} ----
++        // Content text is held back only while it could be a tag prefix; completed calls are
++        // surfaced as OpenAI `delta.tool_calls` (non-stream: message.tool_calls).
++        struct ToolCallOut { std::string id, name, arguments; };
++        std::vector<ToolCallOut> tool_calls;
++        std::string tool_state = "text";   // text | name | args
++        std::string tool_pending;
++        std::string call_name;
++
++        auto emit_tool_call = [&](size_t idx, const ToolCallOut& tc) -> bool {
++            if (!stream) return true;
++            std::ostringstream ev;
++            ev << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
++               << created_ts << ",\"model\":\"" << json_escape(model_id)
++               << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" << idx
++               << ",\"id\":\"" << json_escape(tc.id) << "\",\"type\":\"function\",\"function\":{\"name\":\""
++               << json_escape(tc.name) << "\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n";
++            if (!send_str(cli, ev.str())) return false;
++            std::ostringstream ev2;
++            ev2 << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
++                << created_ts << ",\"model\":\"" << json_escape(model_id)
++                << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" << idx
++                << ",\"function\":{\"arguments\":\"" << json_escape(tc.arguments) << "\"}}]},\"finish_reason\":null}]}\n\n";
++            return send_str(cli, ev2.str());
++        };
++
++        auto finish_tool_call = [&](std::string name, std::string args) -> bool {
++            std::string id;
++            const std::string cid_tag = "[CALL_ID]";
++            const size_t cidp = name.find(cid_tag);
++            if (cidp != std::string::npos) {
++                id = name.substr(cidp + cid_tag.size());
++                name = name.substr(0, cidp);
++            }
++            auto trim = [](std::string& s) {
++                const char* ws = " \t\r\n";
++                const size_t a = s.find_first_not_of(ws);
++                if (a == std::string::npos) { s.clear(); return; }
++                const size_t b = s.find_last_not_of(ws);
++                s = s.substr(a, b - a + 1);
++            };
++            trim(name);
++            trim(args);
++            if (args.empty()) args = "{}";
++            if (name.empty()) return true;
++            ToolCallOut tc;
++            tc.id = !id.empty() ? id
++                                : ("call_" + std::to_string((long long)req_seq) + "_" +
++                                   std::to_string((long long)tool_calls.size()));
++            tc.name = name;
++            tc.arguments = args;
++            tool_calls.push_back(tc);
++            return emit_tool_call(tool_calls.size() - 1, tc);
++        };
++
++        auto feed_content = [&](const std::string& chunk) -> bool {
++            tool_pending += chunk;
++            for (;;) {
++                if (tool_state == "text") {
++                    const char* tag1 = "[TOOL_CALLS]";
++                    const char* tag2 = "[CALLS]";
++                    const size_t p1 = tool_pending.find(tag1);
++                    const size_t p2 = tool_pending.find(tag2);
++                    size_t p = std::string::npos, tlen = 0;
++                    if (p1 != std::string::npos && (p2 == std::string::npos || p1 <= p2)) {
++                        p = p1; tlen = std::strlen(tag1);
++                    } else if (p2 != std::string::npos) {
++                        p = p2; tlen = std::strlen(tag2);
++                    }
++                    if (p != std::string::npos) {
++                        if (p > 0 && !emit_piece(tool_pending.substr(0, p), false)) return false;
++                        tool_pending.erase(0, p + tlen);
++                        tool_state = "name";
++                        continue;
++                    }
++                    const size_t hold = std::max(nc_tag_suffix_len(tool_pending, tag1),
++                                                 nc_tag_suffix_len(tool_pending, tag2));
++                    const size_t emit_n = tool_pending.size() - hold;
++                    if (emit_n > 0) {
++                        if (!emit_piece(tool_pending.substr(0, emit_n), false)) return false;
++                        tool_pending.erase(0, emit_n);
++                    }
++                    return true;
++                }
++                if (tool_state == "name") {
++                    const char* tag_args = "[ARGS]";
++                    const size_t q = tool_pending.find(tag_args);
++                    if (q == std::string::npos) {
++                        const size_t hold = nc_tag_suffix_len(tool_pending, tag_args);
++                        const size_t take = tool_pending.size() - hold;
++                        call_name += tool_pending.substr(0, take);
++                        tool_pending.erase(0, take);
++                        return true;
++                    }
++                    call_name += tool_pending.substr(0, q);
++                    tool_pending.erase(0, q + std::strlen(tag_args));
++                    tool_state = "args";
++                    continue;
++                }
++                // args: wait for one complete JSON object
++                while (!tool_pending.empty() &&
++                       (tool_pending[0] == ' ' || tool_pending[0] == '\t' ||
++                        tool_pending[0] == '\r' || tool_pending[0] == '\n')) {
++                    tool_pending.erase(0, 1);
++                }
++                if (tool_pending.empty()) return true;
++                if (tool_pending[0] != '{') return true;   // non-JSON args: only resolved at stream end
++                const size_t end = nc_scan_json_object_end(tool_pending, 0);
++                if (end == 0) return true;
++                std::string args = tool_pending.substr(0, end);
++                tool_pending.erase(0, end);
++                const bool ok = finish_tool_call(call_name, args);
++                call_name.clear();
++                tool_state = "text";
++                if (!ok) return false;
++                continue;
++            }
++        };
++
++        auto emit_text = [&](const std::string& piece, bool is_reasoning) -> bool {
++            if (piece.empty()) return true;
++            if (is_reasoning) return emit_piece(piece, true);
++            return feed_content(piece);
++        };
++
++        auto flush_tool_parser = [&]() -> bool {
++            if (in_think) return true;
++            if (tool_state == "text") {
++                if (tool_pending.empty()) return true;
++                std::string rest;
++                rest.swap(tool_pending);
++                return emit_piece(rest, false);
++            }
++            if (tool_state == "name") {
++                std::string nm = call_name + tool_pending;
++                call_name.clear();
++                tool_pending.clear();
++                tool_state = "text";
++                return finish_tool_call(nm, "{}");
++            }
++            // args: incomplete JSON at end of stream
++            std::string nm = call_name;
++            std::string args;
++            args.swap(tool_pending);
++            call_name.clear();
++            tool_state = "text";
++            if (std::strcmp(finish_reason, "stop") != 0) return true;   // truncated by max_tokens: drop partial call
++            return finish_tool_call(nm, args);
++        };
++
+         auto check_stop = [&]() -> bool {
+             if (stop_seqs.empty() || in_think) return false;
+             for (const auto& s : stop_seqs) {
+@@ -793,9 +1872,15 @@ inline int run_openai_http_server(NcEngine& eng,
+                 return false;
+             }
+             ++gen_cnt;
++            {
++                std::lock_guard<std::mutex> lk(ui_mu);
++                live.generated = gen_cnt;
++                const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_tg0).count();
++                if (el > 0.02) live.tok_s = (double)gen_cnt / el;
++            }
+             if (tid == TekkenTokenizer::ID_THINK) {
+                 if (!utf8_pending.empty()) {
+-                    if (!emit_piece(utf8_pending, in_think)) { client_alive = false; return false; }
++                    if (!emit_text(utf8_pending, in_think)) { client_alive = false; return false; }
+                     utf8_pending.clear();
+                 }
+                 in_think = true;
+@@ -803,16 +1888,27 @@ inline int run_openai_http_server(NcEngine& eng,
+             }
+             if (tid == TekkenTokenizer::ID_THINK_END) {
+                 if (!utf8_pending.empty()) {
+-                    if (!emit_piece(utf8_pending, in_think)) { client_alive = false; return false; }
++                    if (!emit_text(utf8_pending, in_think)) { client_alive = false; return false; }
+                     utf8_pending.clear();
+                 }
+                 in_think = false;
+                 return gen_cnt < max_tokens;
+             }
+-            utf8_pending += tok.decode_token(tid, false);
++            std::string piece = tok.decode_token(tid, false);
++            if (piece.empty()) {
++                // Structural tool tokens surface as literal tags for the stream parser.
++                const std::string sp = tok.decode_token(tid, true);
++                if (sp == "[TOOL_CALLS]" || sp == "[/TOOL_CALLS]" || sp == "[CALLS]" ||
++                    sp == "[ARGS]" || sp == "[CALL_ID]" || sp == "[TOOL_RESULTS]" ||
++                    sp == "[/TOOL_RESULTS]" || sp == "[AVAILABLE_TOOLS]" ||
++                    sp == "[/AVAILABLE_TOOLS]" || sp == "[TOOL_CONTENT]") {
++                    piece = sp;
++                }
++            }
++            utf8_pending += piece;
+             std::string ready = flush_complete_utf8(utf8_pending);
+             if (!ready.empty()) {
+-                if (!emit_piece(ready, in_think)) { client_alive = false; return false; }
++                if (!emit_text(ready, in_think)) { client_alive = false; return false; }
+             }
+             if (check_stop()) {
+                 finish_reason = "stop";
+@@ -823,9 +1919,13 @@ inline int run_openai_http_server(NcEngine& eng,
+ 
+         while (client_alive && gen_cnt < max_tokens) {
+             if (!consume_token(next_id)) break;
+-            if (pl.mtp_loaded && temp <= 0.0f) {
++            if (pl.mtp_loaded) {
+                 std::vector<int> step_toks;
+-                if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
++                const bool step_ok = (temp <= 0.0f)
++                    ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
++                    : eng.step_mtp_sample(next_id, opts.mtp_depth, temp, top_p, min_p, top_k, rng,
++                                          step_toks, err);
++                if (!step_ok) {
+                     std::fprintf(stderr, "[nc-http] MTP step error: %s\n", err.c_str());
+                     break;
+                 }
+@@ -844,15 +1944,21 @@ inline int run_openai_http_server(NcEngine& eng,
+                 if (temp > 0.0f) next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
+             }
+         }
+-        if (client_alive && !utf8_pending.empty()) {
+-            emit_piece(utf8_pending, in_think);
+-            utf8_pending.clear();
++        if (client_alive) {
++            if (!utf8_pending.empty()) {
++                emit_text(utf8_pending, in_think);
++                utf8_pending.clear();
++            }
++            if (!in_think) flush_tool_parser();
++        }
++        if (std::strcmp(finish_reason, "stop") == 0 && !tool_calls.empty()) {
++            finish_reason = "tool_calls";
+         }
+ 
          auto t_tg1 = std::chrono::steady_clock::now();
          if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
          double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
@@ -938,8 +2678,78 @@ index 814d0e6..0bb90dd 100644
          const int pp_n = delta_n;
          const int pred_n = std::max(0, gen_cnt - 1);
          const double pp_tps = (double)pp_n / std::max(pp_ms / 1000.0, 1e-9);
+@@ -863,6 +1969,28 @@ inline int run_openai_http_server(NcEngine& eng,
+         const double mtp_pct = st.mtp_drafted > 0
+             ? (100.0 * (double)st.mtp_accepted / (double)st.mtp_drafted) : 0.0;
+ 
++        {   // /metrics bookkeeping (recent requests, totals, history sparks)
++            std::lock_guard<std::mutex> lk(ui_mu);
++            UiReqRec rec;
++            rec.time = std::time(nullptr);
++            rec.prompt_tokens = pp_total_n;
++            rec.reused = cache_n;
++            rec.output_tokens = gen_cnt;
++            rec.prompt_ms = pp_ms;
++            rec.decode_tok_s = tg_tps;
++            rec.hit_rate = hit_pct / 100.0;
++            rec.duration_s = (pp_ms + tg_ms) / 1000.0;
++            rec.finish = finish_reason;
++            recent_reqs.push_back(rec);
++            if (recent_reqs.size() > 64) recent_reqs.erase(recent_reqs.begin());
++            ++total_reqs;
++            total_prompt += pp_total_n;
++            total_reused += cache_n;
++            total_output += gen_cnt;
++            total_prompt_ms += pp_ms;
++            total_decode_ms += tg_ms;
++        }
++
+         std::ostringstream tail;
+         tail << "\"usage\":{\"prompt_tokens\":" << pp_total_n
+              << ",\"completion_tokens\":" << gen_cnt
+@@ -895,16 +2023,39 @@ inline int run_openai_http_server(NcEngine& eng,
+             if (!reasoning_acc.empty()) {
+                 body << ",\"reasoning_content\":\"" << json_escape(reasoning_acc) << "\"";
+             }
++            if (!tool_calls.empty()) {
++                body << ",\"tool_calls\":[";
++                for (size_t ti = 0; ti < tool_calls.size(); ++ti) {
++                    if (ti) body << ",";
++                    body << "{\"id\":\"" << json_escape(tool_calls[ti].id)
++                         << "\",\"type\":\"function\",\"function\":{\"name\":\""
++                         << json_escape(tool_calls[ti].name) << "\",\"arguments\":\""
++                         << json_escape(tool_calls[ti].arguments) << "\"}}";
++                }
++                body << "]";
++            }
+             body << "},\"finish_reason\":\"" << finish_reason << "\"}]," << tail.str() << "}";
+             send_json_response(cli, 200, "OK", body.str());
+         }
+ 
+         std::fprintf(stderr,
+             "[nc-http] #%llu %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) hit=%.1f%% mtp=%.1f%% finish=%s\n",
+-            (unsigned long long)req_counter, stream ? "SSE" : "JSON",
++            (unsigned long long)req_seq, stream ? "SSE" : "JSON",
+             pp_n, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
+         std::fflush(stderr);
+         nc_close_sock(cli);
++    };
++
++    for (;;) {
++        sockaddr_in cli_addr{};
++#ifdef _WIN32
++        int cli_len = sizeof(cli_addr);
++#else
++        socklen_t cli_len = sizeof(cli_addr);
++#endif
++        nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
++        if (cli == NC_INVALID_SOCK) continue;
++        std::thread(handle_conn, cli).detach();
+     }
+ 
+     nc_close_sock(srv);
 diff --git a/engine/src/nemochonk/nc_kernels.cu b/engine/src/nemochonk/nc_kernels.cu
-index 04531c6..c0c6c92 100644
+index 04531c6..440dc58 100644
 --- a/engine/src/nemochonk/nc_kernels.cu
 +++ b/engine/src/nemochonk/nc_kernels.cu
 @@ -4,8 +4,10 @@
@@ -953,10 +2763,208 @@ index 04531c6..c0c6c92 100644
  
  namespace strata::nemochonk {
  
-@@ -1768,6 +1770,145 @@ __global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
+@@ -1442,6 +1444,36 @@ void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
+ }
+ 
+ // ============================================================================
++// ---- INT8 KV cache helpers (symmetric per-token int8 with float scale) ----
++__device__ __forceinline__ int nc_q8_byte(uint32_t w, int i) {
++    return (int)(int8_t)((w >> (i * 8)) & 0xFFu);
++}
++
++__device__ __forceinline__ uint32_t nc_f32x2_to_half2_bits_dev(float a, float b) {
++    __half2 h2 = __floats2half2_rn(a, b);
++    return *reinterpret_cast<uint32_t*>(&h2);
++}
++
++// 8 int8 values (in two uint32 words) -> packed 8 bf16 (uint4)
++__device__ __forceinline__ uint4 nc_q8x8_to_bf16x8(uint2 raw, float sc) {
++    uint4 r;
++    r.x = nc_f32x2_to_bf162_bits((float)nc_q8_byte(raw.x, 0) * sc, (float)nc_q8_byte(raw.x, 1) * sc);
++    r.y = nc_f32x2_to_bf162_bits((float)nc_q8_byte(raw.x, 2) * sc, (float)nc_q8_byte(raw.x, 3) * sc);
++    r.z = nc_f32x2_to_bf162_bits((float)nc_q8_byte(raw.y, 0) * sc, (float)nc_q8_byte(raw.y, 1) * sc);
++    r.w = nc_f32x2_to_bf162_bits((float)nc_q8_byte(raw.y, 2) * sc, (float)nc_q8_byte(raw.y, 3) * sc);
++    return r;
++}
++
++// 8 int8 values -> packed 8 half (uint4)
++__device__ __forceinline__ uint4 nc_q8x8_to_half4(uint2 raw, float sc) {
++    uint4 r;
++    r.x = nc_f32x2_to_half2_bits_dev((float)nc_q8_byte(raw.x, 0) * sc, (float)nc_q8_byte(raw.x, 1) * sc);
++    r.y = nc_f32x2_to_half2_bits_dev((float)nc_q8_byte(raw.x, 2) * sc, (float)nc_q8_byte(raw.x, 3) * sc);
++    r.z = nc_f32x2_to_half2_bits_dev((float)nc_q8_byte(raw.y, 0) * sc, (float)nc_q8_byte(raw.y, 1) * sc);
++    r.w = nc_f32x2_to_half2_bits_dev((float)nc_q8_byte(raw.y, 2) * sc, (float)nc_q8_byte(raw.y, 3) * sc);
++    return r;
++}
++
+ // 5. DSA Lightning Indexer + Sparse/Full MQA Attention (NoPE, KV=1, D=256)
+ // ============================================================================
+ __global__ void k_kv_cache_append(const __nv_bfloat16* __restrict__ k,
+@@ -1485,18 +1517,121 @@ void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cach
+         k_idx, idx_k_cache, pos_start, T, idx_dim);
+ }
+ 
++// INT8 KV append: one 256-thread block per token; symmetric per-token int8 with float scale.
++__global__ void k_kv_cache_append_q8(const __nv_bfloat16* __restrict__ k,
++                                     const __nv_bfloat16* __restrict__ v,
++                                     int8_t* __restrict__ k_cache,
++                                     int8_t* __restrict__ v_cache,
++                                     float* __restrict__ k_scale,
++                                     float* __restrict__ v_scale,
++                                     int pos_start, int T, int D) {
++    const int t = blockIdx.x;
++    const int d = threadIdx.x;
++    float kv = 0.0f, vv = 0.0f;
++    if (d < D) {
++        kv = nc_bf16_to_f32_dev(k[(int64_t)t * D + d]);
++        vv = nc_bf16_to_f32_dev(v[(int64_t)t * D + d]);
++    }
++    float ak = fabsf(kv), av = fabsf(vv);
++    #pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        ak = fmaxf(ak, __shfl_xor_sync(0xFFFFFFFFu, ak, off));
++        av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, off));
++    }
++    __shared__ float sm[2][8];
++    const int lane = d & 31, wid = d >> 5;
++    if (lane == 0) { sm[0][wid] = ak; sm[1][wid] = av; }
++    __syncthreads();
++    if (d == 0) {
++        float mk = 0.0f, mv = 0.0f;
++        const int nw = (int)(blockDim.x >> 5);
++        for (int w = 0; w < nw; ++w) { mk = fmaxf(mk, sm[0][w]); mv = fmaxf(mv, sm[1][w]); }
++        sm[0][0] = mk; sm[1][0] = mv;
++    }
++    __syncthreads();
++    const float mk = sm[0][0], mv = sm[1][0];
++    const float sk = (mk > 0.0f) ? (mk / 127.0f) : 0.0f;
++    const float sv = (mv > 0.0f) ? (mv / 127.0f) : 0.0f;
++    if (d == 0) {
++        k_scale[pos_start + t] = sk;
++        v_scale[pos_start + t] = sv;
++    }
++    if (d < D) {
++        int qk = (sk > 0.0f) ? __float2int_rn(kv / sk) : 0;
++        int qv = (sv > 0.0f) ? __float2int_rn(vv / sv) : 0;
++        qk = qk < -127 ? -127 : (qk > 127 ? 127 : qk);
++        qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
++        k_cache[(int64_t)(pos_start + t) * D + d] = (int8_t)qk;
++        v_cache[(int64_t)(pos_start + t) * D + d] = (int8_t)qv;
++    }
++}
++
++void nc_kv_cache_append_q8(const __nv_bfloat16* k, const __nv_bfloat16* v,
++                           int8_t* k_cache, int8_t* v_cache,
++                           float* k_scale, float* v_scale,
++                           int pos_start, int T, int head_dim, cudaStream_t stream) {
++    if (T <= 0) return;
++    k_kv_cache_append_q8<<<T, 256, 0, stream>>>(
++        k, v, k_cache, v_cache, k_scale, v_scale, pos_start, T, head_dim);
++}
++
++__global__ void k_idx_k_cache_append_q8(const __nv_bfloat16* __restrict__ k_idx,
++                                        int8_t* __restrict__ idx_k_cache,
++                                        float* __restrict__ idx_k_scale,
++                                        int pos_start, int T, int D) {
++    const int t = blockIdx.x;
++    const int d = threadIdx.x;
++    float x = 0.0f;
++    if (d < D) x = nc_bf16_to_f32_dev(k_idx[(int64_t)t * D + d]);
++    float ax = fabsf(x);
++    #pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        ax = fmaxf(ax, __shfl_xor_sync(0xFFFFFFFFu, ax, off));
++    }
++    __shared__ float sm[8];
++    const int lane = d & 31, wid = d >> 5;
++    if (lane == 0) sm[wid] = ax;
++    __syncthreads();
++    if (d == 0) {
++        float mx = 0.0f;
++        const int nw = (int)(blockDim.x >> 5);
++        for (int w = 0; w < nw; ++w) mx = fmaxf(mx, sm[w]);
++        sm[0] = mx;
++    }
++    __syncthreads();
++    const float mx = sm[0];
++    const float sc = (mx > 0.0f) ? (mx / 127.0f) : 0.0f;
++    if (d == 0) idx_k_scale[pos_start + t] = sc;
++    if (d < D) {
++        int q = (sc > 0.0f) ? __float2int_rn(x / sc) : 0;
++        q = q < -127 ? -127 : (q > 127 ? 127 : q);
++        idx_k_cache[(int64_t)(pos_start + t) * D + d] = (int8_t)q;
++    }
++}
++
++void nc_idx_k_cache_append_q8(const __nv_bfloat16* k_idx, int8_t* idx_k_cache,
++                              float* idx_k_scale, int pos_start, int T, int idx_dim,
++                              cudaStream_t stream) {
++    if (T <= 0) return;
++    k_idx_k_cache_append_q8<<<T, 256, 0, stream>>>(
++        k_idx, idx_k_cache, idx_k_scale, pos_start, T, idx_dim);
++}
++
+ // Vectorized 128-bit LDG.E.128 DSA Lightning Indexer scorer (8 keys/block, shared Q_idx, ~850 GB/s at 256K!)
++template <bool Q8>
+ __global__ void __launch_bounds__(128, 4)
+ k_dsa_indexer_scores_vec(const __nv_bfloat16* __restrict__ q_idx,
+                          const __nv_bfloat16* __restrict__ w_idx,
+                          const __nv_bfloat16* __restrict__ idx_k_cache,
++                         const int8_t* __restrict__ idx_k_q8,
++                         const float* __restrict__ idx_k_scale,
+                          float* __restrict__ scores,
+                          int pos_start, int score_stride, int idx_heads, float w_scale) {
+     const int t = blockIdx.y;
+     const int q_pos = pos_start + t;
+     const int tid = threadIdx.x;
+     const int hw = tid >> 4;     // 0..7 (8 keys per 128-thread block)
+-    const int slane = tid & 15;  // 0..15 (16 lanes x 8 BF16s = 128 dims)
++    const int slane = tid & 15;  // 0..15 (16 lanes x 8 dims = 128 dims)
+ 
+     __shared__ uint4 s_q[8][16];
+     __shared__ float s_w[8];
+@@ -1516,13 +1651,25 @@ k_dsa_indexer_scores_vec(const __nv_bfloat16* __restrict__ q_idx,
+ 
+     const int j = blockIdx.x * 8 + hw;
+     const bool valid = (j <= q_pos);
+-    const uint4 kb = valid
+-        ? __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)j * 128) + slane)
+-        : make_uint4(0u, 0u, 0u, 0u);
+-    const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
+-    const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
+-    const float2 k45 = nc_bf162_to_f32x2_dev(kb.z);
+-    const float2 k67 = nc_bf162_to_f32x2_dev(kb.w);
++    float2 k01 = make_float2(0.0f, 0.0f), k23 = k01, k45 = k01, k67 = k01;
++    if constexpr (Q8) {
++        if (valid) {
++            const float ks = __ldg(idx_k_scale + j);
++            const uint2 kb = __ldg(reinterpret_cast<const uint2*>(idx_k_q8 + (int64_t)j * 128) + slane);
++            k01 = make_float2((float)nc_q8_byte(kb.x, 0) * ks, (float)nc_q8_byte(kb.x, 1) * ks);
++            k23 = make_float2((float)nc_q8_byte(kb.x, 2) * ks, (float)nc_q8_byte(kb.x, 3) * ks);
++            k45 = make_float2((float)nc_q8_byte(kb.y, 0) * ks, (float)nc_q8_byte(kb.y, 1) * ks);
++            k67 = make_float2((float)nc_q8_byte(kb.y, 2) * ks, (float)nc_q8_byte(kb.y, 3) * ks);
++        }
++    } else {
++        const uint4 kb = valid
++            ? __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)j * 128) + slane)
++            : make_uint4(0u, 0u, 0u, 0u);
++        k01 = nc_bf162_to_f32x2_dev(kb.x);
++        k23 = nc_bf162_to_f32x2_dev(kb.y);
++        k45 = nc_bf162_to_f32x2_dev(kb.z);
++        k67 = nc_bf162_to_f32x2_dev(kb.w);
++    }
+ 
+     float total = 0.0f;
+     for (int h = 0; h < idx_heads; ++h) {
+@@ -1768,16 +1915,182 @@ __global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
      }
  }
  
+-void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+-                         const __nv_bfloat16* idx_k_cache,
+-                         float* score_scratch, int32_t* topk_out,
+-                         int pos_start, int T, int idx_heads, int idx_dim, int topk,
+-                         cudaStream_t stream, uint32_t* topk_scratch) {
 +// ---- Tensor-Core (WMMA FP16) DSA Lightning Indexer scorer (prefill, sm_70+) ----
 +// scores[t, j] = sum_{h<4} w[t,h] * relu(q[t,h,:] . k[j,:]),  idx_heads=4, idx_dim=128.
 +// Tile: 16 queries (64 rows = 16q x 4h) x 64 keys; 8 warps each own one 16-row (4-query)
@@ -988,10 +2996,13 @@ index 04531c6..c0c6c92 100644
 +static constexpr int NC_IDX_QT = 16;   // queries per block tile (64 rows incl. 4 heads)
 +static constexpr int NC_IDX_KT = 64;   // keys per smem tile
 +
++template <bool Q8>
 +__global__ void __launch_bounds__(256, 2)
 +k_dsa_indexer_scores_tc(const __nv_bfloat16* __restrict__ q_idx,
 +                        const __nv_bfloat16* __restrict__ w_idx,
 +                        const __nv_bfloat16* __restrict__ idx_k_cache,
++                        const int8_t* __restrict__ idx_k_q8,
++                        const float* __restrict__ idx_k_scale,
 +                        float* __restrict__ scores,
 +                        int score_stride, int T, int max_kv,
 +                        int n_key_tiles, int iters, float w_scale) {
@@ -1046,10 +3057,18 @@ index 04531c6..c0c6c92 100644
 +            const int j    = j0 + row;
 +            uint4* dst = reinterpret_cast<uint4*>(&sK[row][part * 32]);
 +            if (j < max_kv) {
-+                const uint4* src = reinterpret_cast<const uint4*>(
-+                    idx_k_cache + (size_t)j * 128 + part * 32);
-+                #pragma unroll
-+                for (int i = 0; i < 4; ++i) dst[i] = nc_cvt8_bf16_to_half(__ldg(src + i));
++                if constexpr (Q8) {
++                    const float sc = __ldg(idx_k_scale + j);
++                    const uint2* src = reinterpret_cast<const uint2*>(
++                        idx_k_q8 + (size_t)j * 128 + part * 32);
++                    #pragma unroll
++                    for (int i = 0; i < 4; ++i) dst[i] = nc_q8x8_to_half4(__ldg(src + i), sc);
++                } else {
++                    const uint4* src = reinterpret_cast<const uint4*>(
++                        idx_k_cache + (size_t)j * 128 + part * 32);
++                    #pragma unroll
++                    for (int i = 0; i < 4; ++i) dst[i] = nc_cvt8_bf16_to_half(__ldg(src + i));
++                }
 +            } else {
 +                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
 +                #pragma unroll
@@ -1096,11 +3115,13 @@ index 04531c6..c0c6c92 100644
 +#endif
 +}
 +
- void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
-                          const __nv_bfloat16* idx_k_cache,
-                          float* score_scratch, int32_t* topk_out,
-@@ -1775,9 +1916,21 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
-                          cudaStream_t stream, uint32_t* topk_scratch) {
++template <bool Q8>
++static void nc_dsa_indexer_topk_impl(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
++                                     const __nv_bfloat16* idx_k_cache,
++                                     const int8_t* idx_k_q8, const float* idx_k_scale,
++                                     float* score_scratch, int32_t* topk_out,
++                                     int pos_start, int T, int idx_heads, int idx_dim, int topk,
++                                     cudaStream_t stream, uint32_t* topk_scratch) {
      int max_kv = pos_start + T;
      float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
 -    dim3 grid((max_kv + 7) / 8, T);
@@ -1113,29 +3134,151 @@ index 04531c6..c0c6c92 100644
 +        const int iters = (n_key_tiles >= 512) ? 4 : ((n_key_tiles >= 128) ? 2 : 1);
 +        const int n_qt  = (T + NC_IDX_QT - 1) / NC_IDX_QT;
 +        dim3 grid((n_key_tiles + iters - 1) / iters, n_qt);
-+        k_dsa_indexer_scores_tc<<<grid, 256, 0, stream>>>(
-+            q_idx, w_idx, idx_k_cache, score_scratch, max_kv, T, max_kv,
++        k_dsa_indexer_scores_tc<Q8><<<grid, 256, 0, stream>>>(
++            q_idx, w_idx, idx_k_cache, idx_k_q8, idx_k_scale,
++            score_scratch, max_kv, T, max_kv,
 +            n_key_tiles, iters, w_scale);
 +    } else {
 +        dim3 grid((max_kv + 7) / 8, T);
-+        k_dsa_indexer_scores_vec<<<grid, 128, 0, stream>>>(
-+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
++        k_dsa_indexer_scores_vec<Q8><<<grid, 128, 0, stream>>>(
++            q_idx, w_idx, idx_k_cache, idx_k_q8, idx_k_scale,
++            score_scratch, pos_start, max_kv, idx_heads, w_scale);
 +    }
  
      if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
          uint32_t* g_hist = topk_scratch;
-@@ -2011,6 +2164,183 @@ __global__ void k_mqa_attn_merge(const float* __restrict__ partial_out,
+@@ -1796,12 +2109,37 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
      }
  }
  
++void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
++                         const __nv_bfloat16* idx_k_cache,
++                         float* score_scratch, int32_t* topk_out,
++                         int pos_start, int T, int idx_heads, int idx_dim, int topk,
++                         cudaStream_t stream, uint32_t* topk_scratch) {
++    nc_dsa_indexer_topk_impl<false>(q_idx, w_idx, idx_k_cache, nullptr, nullptr,
++                                    score_scratch, topk_out, pos_start, T, idx_heads, idx_dim, topk,
++                                    stream, topk_scratch);
++}
++
++void nc_dsa_indexer_topk_q8(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
++                            const int8_t* idx_k_cache, const float* idx_k_scale,
++                            float* score_scratch, int32_t* topk_out,
++                            int pos_start, int T, int idx_heads, int idx_dim, int topk,
++                            cudaStream_t stream, uint32_t* topk_scratch) {
++    nc_dsa_indexer_topk_impl<true>(q_idx, w_idx, nullptr, idx_k_cache, idx_k_scale,
++                                   score_scratch, topk_out, pos_start, T, idx_heads, idx_dim, topk,
++                                   stream, topk_scratch);
++}
++
+ // Roofline 16-Warp Shared-KV MQA FlashAttention (reads K,V ONCE across all 16 Q heads via LDG.E.128!)
+ // 16 warps (512 threads) = 16 Q heads; 32 lanes x 8 BF16s = 256 head_dim; 8 KV vectors per tile in 8 KiB smem!
++template <bool Q8>
+ __global__ void __launch_bounds__(512, 2)
+ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
+                  const __nv_bfloat16* __restrict__ k_cache,
+                  const __nv_bfloat16* __restrict__ v_cache,
++                 const int8_t* __restrict__ k_q8,
++                 const int8_t* __restrict__ v_q8,
++                 const float* __restrict__ k_scale,
++                 const float* __restrict__ v_scale,
+                  const int32_t* __restrict__ sparse_idx,
+                  int topk,
+                  __nv_bfloat16* __restrict__ direct_out,
+@@ -1854,10 +2192,22 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
+             kv_pos = sp_row ? __ldg(sp_row + base + ld_tk) : (base + ld_tk);
+         }
+         if (kv_pos >= 0) {
+-            if (!is_v_loader) {
+-                s_k[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(k_cache + (int64_t)kv_pos * 256) + ld_d8);
++            if constexpr (Q8) {
++                if (!is_v_loader) {
++                    const float sc = __ldg(k_scale + kv_pos);
++                    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(k_q8 + (int64_t)kv_pos * 256) + ld_d8);
++                    s_k[ld_tk][ld_d8] = nc_q8x8_to_bf16x8(raw, sc);
++                } else {
++                    const float sc = __ldg(v_scale + kv_pos);
++                    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(v_q8 + (int64_t)kv_pos * 256) + ld_d8);
++                    s_v[ld_tk][ld_d8] = nc_q8x8_to_bf16x8(raw, sc);
++                }
+             } else {
+-                s_v[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(v_cache + (int64_t)kv_pos * 256) + ld_d8);
++                if (!is_v_loader) {
++                    s_k[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(k_cache + (int64_t)kv_pos * 256) + ld_d8);
++                } else {
++                    s_v[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(v_cache + (int64_t)kv_pos * 256) + ld_d8);
++                }
+             }
+         }
+         __syncthreads();
+@@ -1921,9 +2271,14 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
+     }
+ }
+ 
++template <bool Q8>
+ __global__ void k_mqa_attn_split(const __nv_bfloat16* __restrict__ q,
+                                  const __nv_bfloat16* __restrict__ k_cache,
+                                  const __nv_bfloat16* __restrict__ v_cache,
++                                 const int8_t* __restrict__ k_q8,
++                                 const int8_t* __restrict__ v_q8,
++                                 const float* __restrict__ k_scale,
++                                 const float* __restrict__ v_scale,
+                                  const int32_t* __restrict__ sparse_idx,
+                                  int topk,
+                                  float* __restrict__ partial_out,
+@@ -1953,7 +2308,12 @@ __global__ void k_mqa_attn_split(const __nv_bfloat16* __restrict__ q,
+     for (int i = i0; i < i1; ++i) {
+         int kv_pos = sp_row ? sp_row[i] : i;
+         if (kv_pos < 0) continue;
+-        float k_val = nc_bf16_to_f32_dev(k_cache[(int64_t)kv_pos * 256 + d]);
++        float k_val;
++        if constexpr (Q8) {
++            k_val = (float)k_q8[(int64_t)kv_pos * 256 + d] * __ldg(k_scale + kv_pos);
++        } else {
++            k_val = nc_bf16_to_f32_dev(k_cache[(int64_t)kv_pos * 256 + d]);
++        }
+         float dot = warp_reduce_sum(q_val * k_val);
+         if (lane == 0) s_dot[wid] = dot;
+         __syncthreads();
+@@ -1963,7 +2323,12 @@ __global__ void k_mqa_attn_split(const __nv_bfloat16* __restrict__ q,
+         float new_max = fmaxf(m_max, qk);
+         float alpha   = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
+         float p       = expf(qk - new_max);
+-        float v_val   = nc_bf16_to_f32_dev(v_cache[(int64_t)kv_pos * 256 + d]);
++        float v_val;
++        if constexpr (Q8) {
++            v_val = (float)v_q8[(int64_t)kv_pos * 256 + d] * __ldg(v_scale + kv_pos);
++        } else {
++            v_val = nc_bf16_to_f32_dev(v_cache[(int64_t)kv_pos * 256 + d]);
++        }
+         acc   = fmaf(acc, alpha, p * v_val);
+         l_sum = fmaf(l_sum, alpha, p);
+         m_max = new_max;
+@@ -2011,16 +2376,216 @@ __global__ void k_mqa_attn_merge(const float* __restrict__ partial_out,
+     }
+ }
+ 
+-void nc_mqa_attention(const __nv_bfloat16* q,
+-                      const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+-                      const int32_t* sparse_idx, int topk,
+-                      __nv_bfloat16* out,
+-                      float* split_out_scratch, float* split_ml_scratch,
+-                      int pos_start, int T, int n_heads, int head_dim,
+-                      cudaStream_t stream,
+-                      uint8_t* out_act_q8) {
 +// ---- Tensor-Core (WMMA FP16) MQA attention for prefill (T>=8, n_heads=16, head_dim=256, sm_70+) ----
 +// One block per query token (8 warps); 32-key tiles. Two-pass Flash-style:
 +//   pass 1 streams sparse K tiles -> exact row max m and row sum l (fp32),
 +//   pass 2 recomputes S, builds P=exp(S-m) (fp16), V tiles -> O accumulated in WMMA regs, /l.
++template <bool Q8>
 +__global__ void __launch_bounds__(256, 1)
 +k_mqa_attn_tc(const __nv_bfloat16* __restrict__ q,
 +              const __nv_bfloat16* __restrict__ k_cache,
 +              const __nv_bfloat16* __restrict__ v_cache,
++              const int8_t* __restrict__ k_q8,
++              const int8_t* __restrict__ v_q8,
++              const float* __restrict__ k_scale,
++              const float* __restrict__ v_scale,
 +              const int32_t* __restrict__ sparse_idx,
 +              int topk,
 +              __nv_bfloat16* __restrict__ out,
@@ -1175,16 +3318,24 @@ index 04531c6..c0c6c92 100644
 +    const int srow = tid >> 4;   // head row 0..15 (16 threads per row)
 +    const int scol = tid & 15;   // handles KV cols scol*2, scol*2+1
 +
-+    auto load_kv_tile = [&](const __nv_bfloat16* cache, int base, int cnt) {
++    auto load_kv_tile = [&](const __nv_bfloat16* cache_bf, const int8_t* cache_q8,
++                            const float* scale_arr, int base, int cnt) {
 +        const int r = tid >> 3, seg = tid & 7;   // 32 rows, 8 threads x 32 dims
 +        const int idx = base + r;
 +        int pos = -1;
 +        if (r < cnt) pos = sp_row ? __ldg(sp_row + idx) : idx;
 +        uint4* dst = reinterpret_cast<uint4*>(&sKV[r][seg * 32]);
 +        if (pos >= 0) {
-+            const uint4* src = reinterpret_cast<const uint4*>(cache + (size_t)pos * D + seg * 32);
-+            #pragma unroll
-+            for (int i = 0; i < 4; ++i) dst[i] = nc_cvt8_bf16_to_half(__ldg(src + i));
++            if constexpr (Q8) {
++                const float sc = __ldg(scale_arr + pos);
++                const uint2* src = reinterpret_cast<const uint2*>(cache_q8 + (size_t)pos * D + seg * 32);
++                #pragma unroll
++                for (int i = 0; i < 4; ++i) dst[i] = nc_q8x8_to_half4(__ldg(src + i), sc);
++            } else {
++                const uint4* src = reinterpret_cast<const uint4*>(cache_bf + (size_t)pos * D + seg * 32);
++                #pragma unroll
++                for (int i = 0; i < 4; ++i) dst[i] = nc_cvt8_bf16_to_half(__ldg(src + i));
++            }
 +        } else {
 +            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
 +            #pragma unroll
@@ -1197,7 +3348,7 @@ index 04531c6..c0c6c92 100644
 +    float l_row = 0.0f;
 +    for (int base = 0; base < kv_len; base += KT) {
 +        const int cnt = min(KT, kv_len - base);
-+        load_kv_tile(k_cache, base, cnt);
++        load_kv_tile(k_cache, k_q8, k_scale, base, cnt);
 +        __syncthreads();
 +        {
 +            const int n_tile = warp & 1;
@@ -1245,7 +3396,7 @@ index 04531c6..c0c6c92 100644
 +    wmma::fill_fragment(o_frag1, 0.0f);
 +    for (int base = 0; base < kv_len; base += KT) {
 +        const int cnt = min(KT, kv_len - base);
-+        load_kv_tile(k_cache, base, cnt);
++        load_kv_tile(k_cache, k_q8, k_scale, base, cnt);
 +        __syncthreads();
 +        {
 +            const int n_tile = warp & 1;
@@ -1264,7 +3415,7 @@ index 04531c6..c0c6c92 100644
 +        }
 +        __syncthreads();
 +        // Build P (fp16) and overwrite sKV with the V tile
-+        load_kv_tile(v_cache, base, cnt);
++        load_kv_tile(v_cache, v_q8, v_scale, base, cnt);
 +        {
 +            const int c0 = scol * 2;
 +            float s0 = (sS[0][srow][c0]   + sS[1][srow][c0]   + sS[2][srow][c0]   + sS[3][srow][c0])   * ATTN_SCALE;
@@ -1305,23 +3456,88 @@ index 04531c6..c0c6c92 100644
 +#endif
 +}
 +
- void nc_mqa_attention(const __nv_bfloat16* q,
-                       const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
-                       const int32_t* sparse_idx, int topk,
-@@ -2021,6 +2351,12 @@ void nc_mqa_attention(const __nv_bfloat16* q,
-                       uint8_t* out_act_q8) {
++template <bool Q8>
++static void nc_mqa_attention_impl(const __nv_bfloat16* q,
++                                  const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
++                                  const int8_t* k_q8, const int8_t* v_q8,
++                                  const float* k_scale, const float* v_scale,
++                                  const int32_t* sparse_idx, int topk,
++                                  __nv_bfloat16* out,
++                                  float* split_out_scratch, float* split_ml_scratch,
++                                  int pos_start, int T, int n_heads, int head_dim,
++                                  cudaStream_t stream,
++                                  uint8_t* out_act_q8) {
      int max_kv = sparse_idx ? topk : (pos_start + T);
      const int K_tot = n_heads * head_dim;
 +    if (T >= 8 && n_heads == 16 && head_dim == 256 && out_act_q8 == nullptr &&
 +        !nc_tc_attn_disabled() && current_device_sm() >= 70) {
-+        k_mqa_attn_tc<<<T, 256, 0, stream>>>(
-+            q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T);
++        k_mqa_attn_tc<Q8><<<T, 256, 0, stream>>>(
++            q, k_cache, v_cache, k_q8, v_q8, k_scale, v_scale,
++            sparse_idx, topk, out, pos_start, T);
 +        return;
 +    }
      if (head_dim == 256 && (n_heads & 15) == 0) {
          int n_splits = 1;
          if (T == 1 && max_kv >= 512) n_splits = 32;
-@@ -2291,7 +2627,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
+@@ -2028,8 +2593,9 @@ void nc_mqa_attention(const __nv_bfloat16* q,
+         else if (T <= 6 && max_kv >= 256) n_splits = 8;
+         else if (T <= 16 && max_kv >= 512) n_splits = 4;
+         dim3 grid(T * (n_heads >> 4), n_splits);
+-        k_mqa_attn_mqa16<<<grid, 512, 0, stream>>>(
+-            q, k_cache, v_cache, sparse_idx, topk,
++        k_mqa_attn_mqa16<Q8><<<grid, 512, 0, stream>>>(
++            q, k_cache, v_cache, k_q8, v_q8, k_scale, v_scale,
++            sparse_idx, topk,
+             out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+         if (n_splits > 1) {
+             const bool fuse_q8 = (out_act_q8 != nullptr && T == 1);
+@@ -2045,8 +2611,9 @@ void nc_mqa_attention(const __nv_bfloat16* q,
+     else if (T <= 16 && max_kv >= 512) n_splits = 4;
+ 
+     dim3 grid(T * n_heads, n_splits);
+-    k_mqa_attn_split<<<grid, head_dim, 0, stream>>>(
+-        q, k_cache, v_cache, sparse_idx, topk,
++    k_mqa_attn_split<Q8><<<grid, head_dim, 0, stream>>>(
++        q, k_cache, v_cache, k_q8, v_q8, k_scale, v_scale,
++        sparse_idx, topk,
+         split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+     const bool fuse_q8 = (out_act_q8 != nullptr && T == 1 && (head_dim & 31) == 0);
+     k_mqa_attn_merge<<<T * n_heads, head_dim, 0, stream>>>(
+@@ -2054,6 +2621,33 @@ void nc_mqa_attention(const __nv_bfloat16* q,
+         fuse_q8 ? out_act_q8 : nullptr, K_tot, fuse_q8 ? nc_act_img_dsz(K_tot) : 0);
+ }
+ 
++void nc_mqa_attention(const __nv_bfloat16* q,
++                      const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
++                      const int32_t* sparse_idx, int topk,
++                      __nv_bfloat16* out,
++                      float* split_out_scratch, float* split_ml_scratch,
++                      int pos_start, int T, int n_heads, int head_dim,
++                      cudaStream_t stream,
++                      uint8_t* out_act_q8) {
++    nc_mqa_attention_impl<false>(q, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr,
++                                 sparse_idx, topk, out, split_out_scratch, split_ml_scratch,
++                                 pos_start, T, n_heads, head_dim, stream, out_act_q8);
++}
++
++void nc_mqa_attention_q8(const __nv_bfloat16* q,
++                         const int8_t* k_cache, const int8_t* v_cache,
++                         const float* k_scale, const float* v_scale,
++                         const int32_t* sparse_idx, int topk,
++                         __nv_bfloat16* out,
++                         float* split_out_scratch, float* split_ml_scratch,
++                         int pos_start, int T, int n_heads, int head_dim,
++                         cudaStream_t stream,
++                         uint8_t* out_act_q8) {
++    nc_mqa_attention_impl<true>(q, nullptr, nullptr, k_cache, v_cache, k_scale, v_scale,
++                                sparse_idx, topk, out, split_out_scratch, split_ml_scratch,
++                                pos_start, T, n_heads, head_dim, stream, out_act_q8);
++}
++
+ // ============================================================================
+ // 6. Parallel 256-Thread MoE Router Top-K (17x faster, exact tie-breaking!)
+ // ============================================================================
+@@ -2291,7 +2885,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
      const int row      = blockIdx.x * 16 + sub_wid;
      const int cnt      = grp.count;
  
@@ -1330,7 +3546,7 @@ index 04531c6..c0c6c92 100644
      if (threadIdx.x < cnt) s_toks[threadIdx.x] = group_tok_ids[grp.tok_offset + threadIdx.x];
      __syncthreads();
      if (row >= inter_dim) return;
-@@ -2300,7 +2636,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
+@@ -2300,7 +2894,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
      const uint4* wp = reinterpret_cast<const uint4*>(grp.w1_packed + (int64_t)row * (latent_dim >> 1));
      const uint8_t* sp = grp.w1_scale + (int64_t)row * n_blocks;
  
@@ -1339,7 +3555,7 @@ index 04531c6..c0c6c92 100644
      for (int blk = sub_lane; blk < n_blocks; blk += 8) {
          uint4 wv = __ldg(wp + blk);
          float sc_half = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
-@@ -2318,7 +2654,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
+@@ -2318,7 +2912,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
              float w7 = d_e2m1_2x_reg(p >> 28) * sc_half;
              const int xoff = (blk << 2) + u;
              #pragma unroll
@@ -1348,7 +3564,7 @@ index 04531c6..c0c6c92 100644
                  if (m >= cnt) break;
                  uint4 xv = __ldg(reinterpret_cast<const uint4*>(latent_in + (int64_t)s_toks[m] * latent_dim) + xoff);
                  float2 x0 = nc_bf162_to_f32x2_dev(xv.x);
-@@ -2331,7 +2667,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
+@@ -2331,7 +2925,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
          }
      }
      #pragma unroll
@@ -1357,7 +3573,7 @@ index 04531c6..c0c6c92 100644
          if (m >= cnt) break;
          float s = acc[m];
          s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
-@@ -2363,7 +2699,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
+@@ -2363,7 +2957,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
      const uint4* wp = reinterpret_cast<const uint4*>(grp.w2_packed + (int64_t)row * (inter_dim >> 1));
      const uint8_t* sp = grp.w2_scale + (int64_t)row * n_blocks;
  
@@ -1366,7 +3582,7 @@ index 04531c6..c0c6c92 100644
      for (int blk = lane; blk < n_blocks; blk += 32) {
          uint4 wv = __ldg(wp + blk);
          float sc_half = 0.5f * d_e8m0_to_f32(__ldg(sp + blk));
-@@ -2381,7 +2717,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
+@@ -2381,7 +2975,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
              float w7 = d_e2m1_2x_reg(p >> 28) * sc_half;
              const int xoff = (blk << 2) + u;
              #pragma unroll
@@ -1375,7 +3591,7 @@ index 04531c6..c0c6c92 100644
                  if (m >= cnt) break;
                  uint4 xv = __ldg(reinterpret_cast<const uint4*>(inter_in + (int64_t)(grp.tok_offset + m) * inter_dim) + xoff);
                  float2 x0 = nc_bf162_to_f32x2_dev(xv.x);
-@@ -2394,7 +2730,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
+@@ -2394,7 +2988,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
          }
      }
      #pragma unroll
@@ -1384,7 +3600,7 @@ index 04531c6..c0c6c92 100644
          if (m >= cnt) break;
          float s = warp_reduce_sum(acc[m]);
          if (lane == 0) {
-@@ -2405,6 +2741,185 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
+@@ -2405,6 +2999,185 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
      }
  }
  
@@ -1570,7 +3786,7 @@ index 04531c6..c0c6c92 100644
  void nc_mxfp4_experts_gpu_grouped(
      const __nv_bfloat16* latent_in,
      const GpuExpertGroup* d_groups, int n_groups,
-@@ -2412,6 +2927,29 @@ void nc_mxfp4_experts_gpu_grouped(
+@@ -2412,6 +3185,29 @@ void nc_mxfp4_experts_gpu_grouped(
      __nv_bfloat16* inter_scratch, float* latent_accum,
      int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream) {
      if (n_groups <= 0) return;
@@ -1600,8 +3816,58 @@ index 04531c6..c0c6c92 100644
      dim3 g1((inter_dim + 15) / 16, n_groups);
      k_mxfp4_w1_act_grouped<<<g1, 128, 0, stream>>>(
          latent_in, d_groups, d_group_tok_ids, inter_scratch,
+diff --git a/engine/src/nemochonk/nc_kernels.cuh b/engine/src/nemochonk/nc_kernels.cuh
+index a56ac02..c9623e1 100644
+--- a/engine/src/nemochonk/nc_kernels.cuh
++++ b/engine/src/nemochonk/nc_kernels.cuh
+@@ -187,12 +187,28 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
+ void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
+                            int pos_start, int T, int idx_dim, cudaStream_t stream);
+ 
++// INT8 KV cache variants (symmetric per-token int8 + float scale per token)
++void nc_kv_cache_append_q8(const __nv_bfloat16* k, const __nv_bfloat16* v,
++                           int8_t* k_cache, int8_t* v_cache,
++                           float* k_scale, float* v_scale,
++                           int pos_start, int T, int head_dim, cudaStream_t stream);
++
++void nc_idx_k_cache_append_q8(const __nv_bfloat16* k_idx, int8_t* idx_k_cache,
++                              float* idx_k_scale, int pos_start, int T, int idx_dim,
++                              cudaStream_t stream);
++
+ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                          const __nv_bfloat16* idx_k_cache,
+                          float* score_scratch, int32_t* topk_out,
+                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
+                          cudaStream_t stream, uint32_t* topk_scratch = nullptr);
+ 
++void nc_dsa_indexer_topk_q8(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
++                            const int8_t* idx_k_cache, const float* idx_k_scale,
++                            float* score_scratch, int32_t* topk_out,
++                            int pos_start, int T, int idx_heads, int idx_dim, int topk,
++                            cudaStream_t stream, uint32_t* topk_scratch = nullptr);
++
+ void nc_mqa_attention(const __nv_bfloat16* q,
+                       const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                       const int32_t* sparse_idx, int topk,
+@@ -202,6 +218,16 @@ void nc_mqa_attention(const __nv_bfloat16* q,
+                       cudaStream_t stream,
+                       uint8_t* out_act_q8 = nullptr);
+ 
++void nc_mqa_attention_q8(const __nv_bfloat16* q,
++                         const int8_t* k_cache, const int8_t* v_cache,
++                         const float* k_scale, const float* v_scale,
++                         const int32_t* sparse_idx, int topk,
++                         __nv_bfloat16* out,
++                         float* split_out_scratch, float* split_ml_scratch,
++                         int pos_start, int T, int n_heads, int head_dim,
++                         cudaStream_t stream,
++                         uint8_t* out_act_q8 = nullptr);
++
+ // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
+ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
+                         int32_t* topk_ids, float* topk_weights,
 diff --git a/engine/src/nemochonk/nc_main.cpp b/engine/src/nemochonk/nc_main.cpp
-index 4a90704..e5578a4 100644
+index 4a90704..5aa91ba 100644
 --- a/engine/src/nemochonk/nc_main.cpp
 +++ b/engine/src/nemochonk/nc_main.cpp
 @@ -3,6 +3,7 @@
@@ -1635,7 +3901,39 @@ index 4a90704..e5578a4 100644
          "  --gen N                Max tokens to generate (default: 128)\n"
          "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
          "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
-@@ -312,6 +322,12 @@ int main(int argc, char** argv) {
+@@ -124,6 +134,7 @@ void print_usage() {
+         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
+         "  --ctx N                Max KV context length (default: 8192)\n"
+         "  --chunk N              Prefill chunk size (default: 256)\n"
++        "  --kv int8|bf16         DSA KV cache format (default: bf16; int8 = per-token int8 + fp32 scale)\n"
+         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
+         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
+         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
+@@ -146,6 +157,7 @@ void print_usage() {
+         "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (Strata Web UI & bench)\n"
+         "  --host ADDR            Bind address for --port server (default: 127.0.0.1)\n"
+         "  --served-model-name S  Model ID advertised by /v1/models (default: basename of --model)\n"
++        "  --webui-dir DIR        Serve the Strata Web UI from DIR (default: $NC_WEBUI_DIR or tools/web)\n"
+         "  --version              Print version\n",
+         NEMOCHONK_VERSION);
+ }
+@@ -255,9 +267,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+                 gen_cnt++;
+                 if (next_id == TekkenTokenizer::ID_EOS) break;
+                 if (gen_cnt >= max_new) break;
+-                if (opts.load_mtp && temp <= 0.0f) {
++                if (opts.load_mtp) {
+                     std::vector<int> step_toks;
+-                    if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
++                    const bool step_ok = (temp <= 0.0f)
++                        ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
++                        : eng.step_mtp_sample(next_id, opts.mtp_depth, temp, top_p, min_p, top_k, rng,
++                                              step_toks, err);
++                    if (!step_ok) {
+                         std::printf("ERR %s\n", err.c_str());
+                         std::fflush(stdout);
+                         break;
+@@ -312,6 +328,12 @@ int main(int argc, char** argv) {
      bool do_info = false, do_bench = false, do_serve = false;
      NcHttpServerConfig http_cfg;
      int http_port = 0;
@@ -1648,7 +3946,14 @@ index 4a90704..e5578a4 100644
  
      for (int i = 1; i < argc; ++i) {
          std::string a = argv[i];
-@@ -333,6 +349,12 @@ int main(int argc, char** argv) {
+@@ -327,12 +349,19 @@ int main(int argc, char** argv) {
+         else if (a == "--port") http_port = std::atoi(nx().c_str());
+         else if (a == "--host") http_cfg.host = nx();
+         else if (a == "--served-model-name") http_cfg.served_model_name = nx();
++        else if (a == "--webui-dir") http_cfg.webui_dir = nx();
+         else if (a == "--model") opts.model_dir = nx();
+         else if (a == "--chat") chat_msg = nx();
+         else if (a == "--system") system_msg = nx();
          else if (a == "--reasoning") reasoning_effort = nx();
          else if (a == "--prompt") prompt_txt = nx();
          else if (a == "--ids") ids_csv = nx();
@@ -1661,7 +3966,20 @@ index 4a90704..e5578a4 100644
          else if (a == "--gen") gen_n = std::atoi(nx().c_str());
          else if (a == "--gpus") num_gpus_flag = std::atoi(nx().c_str());
          else if (a == "--gpu-ids") { opts.gpu_ids = parse_csv_ints(nx()); explicit_gpu_ids = true; }
-@@ -373,6 +395,14 @@ int main(int argc, char** argv) {
+@@ -341,6 +370,12 @@ int main(int argc, char** argv) {
+         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
+         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
+         else if (a == "--chunk") opts.max_chunk = std::atoi(nx().c_str());
++        else if (a == "--kv") {
++            std::string kv = nx();
++            if (kv == "int8" || kv == "q8" || kv == "1") opts.kv_int8 = true;
++            else if (kv == "bf16" || kv == "f16" || kv == "0") opts.kv_int8 = false;
++            else { std::fprintf(stderr, "Unknown --kv value: %s (expected int8 or bf16)\n", kv.c_str()); return 2; }
++        }
+         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
+         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
+         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
+@@ -373,6 +408,14 @@ int main(int argc, char** argv) {
          for (int g = 0; g < num_gpus_flag; ++g) opts.gpu_ids.push_back(g);
      }
  
@@ -1676,7 +3994,16 @@ index 4a90704..e5578a4 100644
      // Load tokenizer when needed
      TekkenTokenizer tok;
      std::string err;
-@@ -523,14 +553,31 @@ int main(int argc, char** argv) {
+@@ -401,7 +444,7 @@ int main(int argc, char** argv) {
+         http_cfg.default_min_p = min_p;
+         http_cfg.default_top_k = top_k;
+         http_cfg.default_seed = seed;
+-        http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : 2048;
++        http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : 0;  // 0 = until EOS / context full
+         return run_openai_http_server(eng, tok, opts, http_cfg, sample_logits);
+     }
+ 
+@@ -523,14 +566,31 @@ int main(int argc, char** argv) {
      if (prompt_ids.size() > 24) std::fprintf(stderr, " ...");
      std::fprintf(stderr, "\n");
  
@@ -1710,7 +4037,23 @@ index 4a90704..e5578a4 100644
          std::fprintf(stderr, "ERROR in prefill: %s\n", err.c_str());
          return 1;
      }
-@@ -600,8 +647,8 @@ int main(int argc, char** argv) {
+@@ -568,9 +628,13 @@ int main(int argc, char** argv) {
+         if (next_id == TekkenTokenizer::ID_EOS) break;
+         if (gen_cnt >= gen_n) break;
+ 
+-        if (opts.load_mtp && temp <= 0.0f) {
++        if (opts.load_mtp) {
+             std::vector<int> step_toks;
+-            if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
++            const bool step_ok = (temp <= 0.0f)
++                ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
++                : eng.step_mtp_sample(next_id, opts.mtp_depth, temp, top_p, min_p, top_k, rng,
++                                      step_toks, err);
++            if (!step_ok) {
+                 std::fprintf(stderr, "\nERROR in MTP decode: %s\n", err.c_str());
+                 return 1;
+             }
+@@ -600,8 +664,8 @@ int main(int argc, char** argv) {
      const auto& st = eng.stats();
      double hit_pct = st.total_expert_lookups > 0
          ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
@@ -1722,10 +4065,24 @@ index 4a90704..e5578a4 100644
                   hit_pct, (unsigned long long)(st.vram_expert_hits + st.peer_expert_hits),
                   (unsigned long long)st.total_expert_lookups,
 diff --git a/engine/src/nemochonk/nc_tekken.hpp b/engine/src/nemochonk/nc_tekken.hpp
-index 0b1a276..1c4b2eb 100644
+index 0b1a276..4634735 100644
 --- a/engine/src/nemochonk/nc_tekken.hpp
 +++ b/engine/src/nemochonk/nc_tekken.hpp
-@@ -447,6 +447,28 @@ struct TekkenTokenizer {
+@@ -25,6 +25,13 @@ struct TekkenTokenizer {
+     static constexpr int ID_EOS = 2;           // </s>
+     static constexpr int ID_INST = 3;          // [INST]
+     static constexpr int ID_INST_END = 4;      // [/INST]
++    static constexpr int ID_AVAILABLE_TOOLS = 5;      // [AVAILABLE_TOOLS]
++    static constexpr int ID_AVAILABLE_TOOLS_END = 6;  // [/AVAILABLE_TOOLS]
++    static constexpr int ID_TOOL_RESULTS = 7;         // [TOOL_RESULTS]
++    static constexpr int ID_TOOL_RESULTS_END = 8;     // [/TOOL_RESULTS]
++    static constexpr int ID_TOOL_CALLS = 9;           // [TOOL_CALLS]
++    static constexpr int ID_ARGS = 32;                // [ARGS]
++    static constexpr int ID_CALL_ID = 33;             // [CALL_ID]
+     static constexpr int ID_SYS = 17;          // [SYSTEM_PROMPT]
+     static constexpr int ID_SYS_END = 18;      // [/SYSTEM_PROMPT]
+     static constexpr int ID_THINK = 34;        // [THINK]
+@@ -447,6 +454,28 @@ struct TekkenTokenizer {
          size_t i = 0;
          const size_t n = cps.size();
          while (i < n) {
@@ -1754,6 +4111,68 @@ index 0b1a276..1c4b2eb 100644
              size_t next_i = match_tekken_v15_piece(cps, i);
              if (next_i <= i) next_i = i + 1;
              size_t b0 = byte_offs[i];
+@@ -487,16 +516,34 @@ struct TekkenTokenizer {
+     }
+ 
+     struct ChatMessage {
++        struct ToolCall {
++            std::string id;
++            std::string name;
++            std::string arguments;
++        };
+         std::string role;
+         std::string content;
+         std::string reasoning_content;
++        std::vector<ToolCall> tool_calls;
++        std::string tool_call_id;
++        std::string name;
+     };
+ 
++    // Mistral v15 chat format with optional OpenAI-style tool definitions.
++    // Tool definitions are injected as [AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS] inside the
++    // [SYSTEM_PROMPT] block; assistant tool calls render as [TOOL_CALLS]name[ARGS]{json};
++    // tool results render as [TOOL_RESULTS]{content}[/TOOL_RESULTS].
+     std::vector<int> encode_chat_v15_messages(const std::vector<ChatMessage>& messages,
+-                                              const std::string& reasoning_effort = "low") const {
++                                              const std::string& reasoning_effort = "low",
++                                              const std::string& tools_json = "") const {
+         std::vector<int> ids;
+         ids.push_back(ID_BOS);
+         std::string sys_combined;
++        if (!tools_json.empty()) {
++            sys_combined += "[AVAILABLE_TOOLS]";
++            sys_combined += tools_json;
++            sys_combined += "[/AVAILABLE_TOOLS]";
++        }
+         for (const auto& m : messages) {
+             if (m.role == "system" || m.role == "developer") {
+                 if (!sys_combined.empty()) sys_combined += "\n\n";
+@@ -519,7 +566,12 @@ struct TekkenTokenizer {
+         }
+         for (const auto& m : messages) {
+             if (m.role == "system" || m.role == "developer") continue;
+-            if (m.role == "assistant") {
++            if (m.role == "tool") {
++                ids.push_back(ID_TOOL_RESULTS);
++                auto tids = encode_plain(m.content);
++                ids.insert(ids.end(), tids.begin(), tids.end());
++                ids.push_back(ID_TOOL_RESULTS_END);
++            } else if (m.role == "assistant") {
+                 if (!m.reasoning_content.empty()) {
+                     ids.push_back(ID_THINK);
+                     auto rids = encode_plain(m.reasoning_content);
+@@ -530,6 +582,11 @@ struct TekkenTokenizer {
+                     auto aids = encode_plain(m.content);
+                     ids.insert(ids.end(), aids.begin(), aids.end());
+                 }
++                for (const auto& tc : m.tool_calls) {
++                    std::string call = "[TOOL_CALLS]" + tc.name + "[ARGS]" + tc.arguments;
++                    auto cids = encode_plain(call);
++                    ids.insert(ids.end(), cids.begin(), cids.end());
++                }
+                 ids.push_back(ID_EOS);
+             } else {
+                 ids.push_back(ID_INST);
 diff --git a/engine/src/nemochonk/nc_unit_test.cpp b/engine/src/nemochonk/nc_unit_test.cpp
 index 804cf58..d16a300 100644
 --- a/engine/src/nemochonk/nc_unit_test.cpp

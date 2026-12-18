@@ -14,15 +14,16 @@ git apply patches/0001-nemochonk-v100-tensorcore-vision-pipeline.patch
 
 ### Changed files
 ```
- engine/src/nemochonk/nc_engine.cu         | 500 ++++++++++++++++++++++++--
- engine/src/nemochonk/nc_engine.hpp        |  23 +-
- engine/src/nemochonk/nc_http_server.hpp   | 141 ++++++--
- engine/src/nemochonk/nc_kernels.cu        | 558 +++++++++++++++++++++++++++++-
- engine/src/nemochonk/nc_main.cpp          |  55 ++-
- engine/src/nemochonk/nc_tekken.hpp        |  22 +
- engine/src/nemochonk/nc_unit_test.cpp     | 142 ++++++++
- engine/src/nemochonk/nc_vision_bridge.hpp | 278 +++++++++++++++
- 8 files changed, 1646 insertions(+), 73 deletions(-)
+  engine/src/nemochonk/nc_engine.cu         |  854 ++++++++++++++++++-
+  engine/src/nemochonk/nc_engine.hpp        |   34 +-
+  engine/src/nemochonk/nc_http_server.hpp   | 1309 +++++++++++++++++++++++++++--
+  engine/src/nemochonk/nc_kernels.cu        |  876 ++++++++++++++++++-
+  engine/src/nemochonk/nc_kernels.cuh       |   26 +
+  engine/src/nemochonk/nc_main.cpp          |   82 +-
+  engine/src/nemochonk/nc_tekken.hpp        |   61 +-
+  engine/src/nemochonk/nc_unit_test.cpp     |  142 ++++
+  engine/src/nemochonk/nc_vision_bridge.hpp |  278 ++++++
+ 9 files changed, 3487 insertions(+), 175 deletions(-)
 ```
 
 ### What's in it
@@ -42,6 +43,15 @@ git apply patches/0001-nemochonk-v100-tensorcore-vision-pipeline.patch
 6. **6‑GPU micro‑batch pipeline** — `pipe_init/pipe_try/pipe_run_chunk`, `NC_PIPE_MB`,
    `NC_NO_PIPELINE`; includes the `thread_local` fix for MoE bucketing vectors.
 7. **Unit test** — `test_tc_mqa_and_indexer_parity()`.
+8. **Sampling MTP** — `step_mtp_sample` (exact speculative sampling for `temp > 0`),
+   greedy `step_mtp_greedy` kept for `temp == 0`; Monitor sparkline history resets to 0 at idle.
+9. **Tool / function calling** — OpenAI `tools` → `[AVAILABLE_TOOLS]` in `[SYSTEM_PROMPT]`,
+   assistant `tool_calls` → `[TOOL_CALLS]name[ARGS]{json}`, `role:"tool"` → `[TOOL_RESULTS]`;
+   streaming/non-stream `[TOOL_CALLS]` parser emitting `tool_calls` + `finish_reason: "tool_calls"`.
+10. **INT8 DSA KV cache** — `--kv int8` per-token symmetric int8 K/V/indexer-K caches with fp32 scales
+    (`nc_kv_cache_append_q8`, `nc_idx_k_cache_append_q8`, polymorphic Q8 indexer/attention kernels);
+    halves KV VRAM so 512K context runs `--chunk 8192` + `NC_PIPE_MB=1024` with 100% experts in VRAM.
+    `/metrics` `engine.kv` reflects the active mode (`int8`/`bf16`).
 
 See `../docs/IMPLEMENTATION.md` for details and `../docs/BENCHMARKS.md` for numbers.
 

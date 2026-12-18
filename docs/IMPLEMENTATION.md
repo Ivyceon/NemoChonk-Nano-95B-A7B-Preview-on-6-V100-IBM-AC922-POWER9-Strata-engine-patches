@@ -1,18 +1,19 @@
 # Implementation notes
 
 Everything in `patches/0001-nemochonk-v100-tensorcore-vision-pipeline.patch` touches only
-`engine/src/nemochonk/` (8 files, +1646 / −73 lines):
+`engine/src/nemochonk/` (9 files, +3487 / −175 lines):
 
 | File | Diff |
 |---|---|
-| `nc_engine.cu` | +500 / −? — vision embedding API, MTP emb paths, tagged prefix cache, WMMA v2 grouping, TC attention dispatch helpers, micro-batch pipeline, `thread_local` MoE buckets |
-| `nc_engine.hpp` | new public methods + tagged forward signature |
-| `nc_kernels.cu` | +558 — WMMA MXFP4 expert grouped GEMMs, TC DSA indexer, TC MQA attention |
-| `nc_http_server.hpp` | OpenAI multimodal `content` arrays, tagged prefix reuse, image temp handling |
-| `nc_main.cpp` | `--image/--mmproj/--vision-python/--vision-script/--vision-device/--max-edge`, vision prefill wiring |
-| `nc_tekken.hpp` | special-token longest match in `encode_plain` |
-| `nc_unit_test.cpp` | `test_tc_mqa_and_indexer_parity` (and earlier engine tests retained) |
-| `nc_vision_bridge.hpp` | **new** — shared vision bridge (Pixtral prefill assembly, SVE1 reader, image-ref resolution) |
+| `nc_engine.cu` | +810 / −44 — vision embedding API, MTP emb paths, tagged prefix cache, WMMA v2 grouping, TC attention dispatch helpers, micro-batch pipeline, `thread_local` MoE buckets, INT8 KV allocation/dispatch (`DsaCache`, `alloc_dsa_cache`, `run_dsa_mixer`) |
+| `nc_engine.hpp` | +33 / −1 — new public methods + tagged forward signature, `kv_int8` option |
+| `nc_kernels.cu` | +836 / −40 — WMMA MXFP4 expert grouped GEMMs, TC DSA indexer, TC MQA attention, INT8 KV append/quantize kernels and Q8 templates of the indexer/attention kernels |
+| `nc_kernels.cuh` | +26 *— `nc_kv_cache_append_q8`, `nc_idx_k_cache_append_q8`, `nc_dsa_indexer_topk_q8`, `nc_mqa_attention_q8` declarations* |
+| `nc_http_server.hpp` | +1230 / −79 — OpenAI multimodal `content` arrays, tagged prefix reuse, image temp handling; Mistral v15 tool/function calling (request `tools` → `[AVAILABLE_TOOLS]`, `tool_calls` history, `[TOOL_RESULTS]`, `[TOOL_CALLS]name[ARGS]{json}` stream parser → OpenAI `tool_calls`); static Web UI routes (`/`, `/web/*`, `/fonts/*`), `/metrics`, `/settings`, `/mcp`, extended `/health` |
+| `nc_main.cpp` | +73 / −9 — `--image/--mmproj/--vision-python/--vision-script/--vision-device/--max-edge`, `--webui-dir`, `--kv int8\|bf16`, vision prefill wiring |
+| `nc_tekken.hpp` | +59 / −2 — special-token longest match in `encode_plain`; tool token ids; `ChatMessage` tool fields; `[AVAILABLE_TOOLS]` / `[TOOL_CALLS]…[ARGS]` / `[TOOL_RESULTS]` chat template |
+| `nc_unit_test.cpp` | +142 — `test_tc_mqa_and_indexer_parity` (and earlier engine tests retained) |
+| `nc_vision_bridge.hpp` | **new** (+278) — shared vision bridge (Pixtral prefill assembly, SVE1 reader, image-ref resolution) |
 
 The sections below explain each change and how it can be disabled.
 
@@ -79,7 +80,7 @@ fed token IDs. Here the MTP head can consume embedding rows directly:
   by one position, so MTP KV stays aligned with a mixed text + vision prefill.
 - `forward_input_impl` takes `emb_tags`; when `emb_bf16` is used, the MTP block calls the
   `*_emb` variants instead of the token‑id variants.
-- MTP remains greedy‑only, as upstream (`temp == 0`).
+- MTP works at any temperature: greedy (`temp == 0`) uses `step_mtp_greedy` (GPU argmax, no host softmax); `temp > 0` uses `step_mtp_sample` (exact speculative sampling — see section 10 below).
 
 ---
 
@@ -244,3 +245,39 @@ path on small groups (also passes).
 - `thread_local` MoE buckets are resized lazily to the expert count (512) per thread.
 - `pipe_*` state is lazily initialized on the first eligible chunk; if initialization fails
   (`pipe_init` returns false) the chunk silently falls back to the serial path.
+
+
+## Built-in Web UI (`tools/web`)
+
+The upstream fork's Python server ships a small static SPA in `serve/web/` (Chat, Monitor, About). The C++ `--port` server now serves the same assets:
+
+- Static routes: `GET /` and `/index.html` → `index.html`; `GET /web/<name>` (`.css`, `.js`, `.svg`, `.html`, `.woff2` only, no path separators); `GET /fonts/<name>.woff2`. Root directory comes from `--webui-dir DIR`, otherwise `$NC_WEBUI_DIR`, otherwise the first of `tools/web`, `web`, `serve/web` that contains `index.html`.
+- JSON endpoints expected by `app.js`: `GET /metrics` (JSON with `live`, `engine` (`model`, `max_context`, `images`, `spec`, `mtp_max`), `history` spark arrays, recent `requests` ring of 64 with `prompt_tokens`, `reused`, `output_tokens`, `prompt_ms`, `decode_tok_s`, `hit_rate`, `finish`, `duration_s`, and `totals`); `GET/POST /settings` (optional shared sampling defaults applied to requests that omit the field); `GET /mcp` (returns empty server list); `GET /health` extended with `max_context`, `images`, `image_generation`, `api_key`, `loaded`, `service`, `webui`.
+- Concurrency: the accept loop spawns one worker thread per connection; chat completions are serialized on an engine mutex (`engine_mu`), while static files, `/health`, `/metrics`, `/settings` and `/mcp` answer immediately during a generation. Shared UI state is guarded by `ui_mu`. `/metrics` also serves real hardware data: GPUs via NVML loaded with `dlopen("libnvidia-ml.so.1")` (fallback `nvidia-smi`), CPU/RAM/disk from `/proc`; a background thread refreshes every ~0.9 s so requests never block on sampling.
+- Live progress: text prefill is sliced at `opts.max_chunk` so `live.prompt_read`/`prompt_total` advance chunk by chunk; decode updates `live.generated` and `live.tok_s` per token; `live.state` goes `idle -> reading -> generating -> idle` (RAII reset on all exits). The JSON also includes `hardware`, `hardware_static` (GPU/CPU names, threads), and `engine` (`version`, `kv` = active mode `"int8"`/`"bf16"`, `expert_slots`, `expert_cache_mib` from `placement.expert_vram_gib`, `spec`/`mtp_max`, `images`).
+- Attachment of pictures relies on `health.images` being true (mmproj file exists) and the existing `image_url` data-URL path through `nc_vision_bridge.hpp`.
+- Ship-original `app.js` defaults were adapted: default `temperature` is `0` (greedy) and `samplingUntouched()` returns false, so the engine's MTP path stays active and the UI always sends the chosen sampling fields. The Images generation tab remains hidden (`image_generation: false`).
+
+## OpenAI‑compatible tool / function calling (Mistral v15)
+
+The HTTP server implements the Mistral v15 tool format natively in C++ (mirroring upstream `terminal/serve/nemochonk_dialect.py`):
+
+- **Request → prompt**: `tools` (OpenAI `[{type:"function", function:{name, description, parameters}}]`, or legacy `functions`) is serialized verbatim and placed at the start of the `[SYSTEM_PROMPT]` block as `[AVAILABLE_TOOLS]…[/AVAILABLE_TOOLS]`. `tool_choice: "none"` suppresses the block. Assistant messages with `tool_calls` render as `[TOOL_CALLS]name[ARGS]{json}` before `</s>`; `role: "tool"` messages render as `[TOOL_RESULTS]{content}[/TOOL_RESULTS]` (tool token IDs in Tekken‑v15: `[AVAILABLE_TOOLS]`=5, `[/AVAILABLE_TOOLS]`=6, `[TOOL_RESULTS]`=7, `[/TOOL_RESULTS]`=8, `[TOOL_CALLS]`=9, `[ARGS]`=32, `[CALL_ID]`=33).
+- **Output → `tool_calls`**: a small streaming state machine in the decode loop holds back only potential tag prefixes, passes normal text through as `content` deltas, parses one or more `[TOOL_CALLS]name[ARGS]{json}` blocks (balanced‑brace JSON scanner, `[CALL_ID]` accepted inside the name, parallel calls supported), and emits OpenAI `delta.tool_calls` chunks (first `id`/`type`/`name` + empty `arguments`, then the argument JSON) with final `finish_reason: "tool_calls"`. Non‑stream responses include `message.tool_calls`. Reasoning (`[THINK]…[/THINK]`) still streams as `reasoning_content`; partial calls cut off by `max_tokens` are dropped (`finish_reason: "length"`), complete calls at EOS are kept.
+- **Verified on AC922** (6×V100, MTP d2): single tool call (non‑stream and SSE), tool‑result follow‑up turn (`[TOOL_RESULTS]` → final answer with `finish_reason: "stop"`), two parallel tool calls, and plain no‑tool chat all pass.
+
+
+## 10. Sampling MTP (`temperature > 0`), Monitor tiles & history reset
+
+- `NcEngine::step_mtp_sample` (used whenever `mtp_loaded && temp > 0`; CLI and HTTP): drafts up to `mtp_depth` tokens sampled from the tempered MTP logits `q_i` (compact support with the same `temperature / min_p / top_k / top_p` transform as `sample_logits`), then one batched trunk verify pass on `[last_token, drafts…]`; draft `x` is accepted with `min(1, p(x)/q(x))`, otherwise the replacement token is sampled from normalized `max(0, p − q)` over the target support; if all drafts pass, the bonus token is sampled from the final target row. GDP rollback / MTP KV repair is identical to the greedy path. Greedy (`temp == 0`) still calls `step_mtp_greedy`.
+- Web UI Monitor: the two 1‑second tiles (`Decode` / `Prefill`) and the `tok_s` / `prefill_tok_s_mean` sparkline histories now show live values only while a request is active and return to `0.0` when idle (`/metrics` pushes both series on its ~0.85 s sampling tick; the one‑off per‑request prefill push was removed).
+
+## 11. INT8 DSA KV cache (`--kv int8`)
+
+- **Quantization**: symmetric per-token int8 for the DSA K/V/indexer-K caches; scale = `absmax / 127` stored as fp32 per token (K and V share separate scales; indexer-K has its own). Append kernels `k_kv_cache_append_q8` and `k_idx_k_cache_append_q8` use one 256-thread block per token (warp + block absmax reduction, then quantize + clamp to `[-127, 127]`).
+- **Storage**: `int8_t[max_ctx * dim] + float[max_ctx]` per cache → ~326 MiB versus 640 MiB per DSA layer at 512K (about 0.5% scale overhead). The model's `params.json` declares `dsa.fp8_kv_cache: true` and `fp8_indexer: true`, so int8 KV is still above the precision the checkpoint was exported for.
+- **Read paths**: indexer vector/TC kernels and MQA attention (`mqa16`, `split`, `tc`) are templated on `bool Q8`. Q8 instantiations load `uint2` (8 int8 values) + per-token scale and dequantize into `__half` / BF16 shared tiles on the fly; BF16 instantiations are unchanged, and the old public functions remain wrappers around `impl<false>`.
+- **Engine / CLI**: `NcEngineOpts::kv_int8` (default `false` = BF16), CLI `--kv int8|bf16`, `DsaCache` gains q8 pointers + scale arrays, and `Impl::alloc_dsa_cache` handles both DSA blocks and the MTP cache. Startup log prints `KV cache mode: …`; `/metrics` `engine.kv` reports the active mode.
+- **AC922 deployment**: `--ctx 524288 --chunk 8192 --kv int8` with `NC_PIPE_MB=1024`. Loads in ~63 s with 14,848/14,848 expert slots in VRAM (100%); tightest GPUs after load: GPU1 683 MiB free, GPU2/GPU4 939 MiB free, GPU5 ~3.8 GiB (plus 384 MiB engine reserve enforced during expert placement).
+- **Measured** (MTP depth 2): 7,325-token prompt prefill **3,351 tok/s** (was 1,762–1,783 tok/s at BF16 chunk 2048), 18,060-token needle-in-haystack **2,882 tok/s** with exact secret recall; greedy decode ~90 tok/s (MTP 75%), temp 0.7 ~67 tok/s; tool calling and SSE streaming pass.
+- **Disable**: `--kv bf16` (or omit `--kv`). With BF16 KV at 512K, keep `--chunk 2048` and `NC_PIPE_MB=512`.

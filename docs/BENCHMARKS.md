@@ -195,10 +195,10 @@ Using 8K (6.64 s), 25K (21.68 s) and 64K (62.44 s) wall times, `T(N) ≈ aN + bN
    → short by ~1.1 GiB (plus reserve).
 3. **Time**: serialized 4 × (prefill + decode) would take well over an hour per batch.
 
-FP8/INT8 KV would halve KV size (making 4×512K fit in capacity), but on Volta (no native
-FP8) it would not speed up prefill: indexer and MQA attention were SIMT instruction/latency
-bound (measured bandwidth ~19–70 GB/s vs ~5.4 TB/s aggregate peak). The real prefill wins
-came from TC indexer/attention + the cross‑GPU pipeline (section 4).
+INT8 KV (`--kv int8`, now implemented — see §5.5) halves KV size and is what lets a 512K
+context run `--chunk 8192` + `NC_PIPE_MB=1024` with all experts in VRAM; quantization alone
+does not lift the old chunk‑2048 baseline much, the prefill win comes from the larger chunk
+it unlocks. 4×512K concurrency remains unsupported by the single-slot engine architecture.
 
 ---
 
@@ -222,3 +222,19 @@ came from TC indexer/attention + the cross‑GPU pipeline (section 4).
   pp 1,031 tok/s for the whole 1428‑token prompt, tg 86.6 tok/s. (Before the chunked
   attention change the encoder peaked at 7.46 GiB and OOM‑ed on GPU0, which only had
   ~5.6 GiB free.)
+
+### 5.5 INT8 KV cache at full 512K configuration
+
+Deployment: `--ctx 524288 --chunk 8192 --kv int8`, `NC_PIPE_MB=1024`, MTP depth 2, 6×V100-16GB.
+
+- Load: ~63 s; every GPU reports 512/512 expert slots (14,848/14,848 total = 100% in VRAM).
+  `kv+scratch` = 3.04 GiB per GPU; free after load: GPU0 5.6 GiB, GPU1 683 MiB, GPU2 939 MiB,
+  GPU3 2.3 GiB, GPU4 939 MiB, GPU5 3.7 GiB.
+- Prefill: 7,325-token prompt **3,351.1 tok/s** (`prompt_ms` 2,186) vs 1,762–1,783 tok/s on the
+  earlier BF16/chunk-2048 service at the same prompt length; 18,060-token prompt **2,881.7 tok/s**.
+- Decode + MTP: greedy 18K context 90.1 tok/s (MTP accept 75.0%); 7.3K prompt `temp 0.7` 67.2 tok/s
+  (accept 58.9%); tool-calling request 73.6 tok/s (accept 72.0%); SSE stream 73.7 tok/s.
+- Accuracy check: 18,060-token needle-in-haystack with the secret placed at the start returns
+  `PLUM-7429-BLUE` exactly (greedy, 35 tokens incl. reasoning); short-answer generation coherent.
+- BF16 comparison: `--kv bf16` remains the default and unchanged; at 512K it needs `--chunk 2048`
+  + `NC_PIPE_MB=512` because GPU1 falls below the 384 MiB expert-placement reserve at chunk 8192.
